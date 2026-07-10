@@ -1,0 +1,19 @@
+{
+  "chains": [
+    {
+      "id": "pcb",
+      "name": "PCB / CCL",
+      "keywords": ["PCB", "CCL", "覆铜板", "电子布", "铜箔", "PPO"]
+    },
+    {
+      "id": "optical",
+      "name": "光模块",
+      "keywords": ["光模块", "800G", "1.6T", "CPO", "硅光"]
+    },
+    {
+      "id": "ai-server",
+      "name": "AI 服务器",
+      "keywords": ["AI服务器", "算力", "GPU服务器", "数据中心"]
+    }
+  ]
+}

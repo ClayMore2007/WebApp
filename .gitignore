@@ -1,0 +1,17 @@
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/backups/
+data/cache/
+data/*.jsonl
+data/*_state.json
+data/investment_news_cache/
+__pycache__/
+.venv/
+node_modules/
+frontend/dist/
+logs/
+vendor/
+.env
+.env.*
+!.env.example

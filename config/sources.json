@@ -1,0 +1,32 @@
+{
+  "sources": [
+    {
+      "id": "rss:36kr-ai",
+      "type": "rss",
+      "name": "36Kr AI",
+      "url": "https://36kr.com/feed",
+      "enabled": true
+    },
+    {
+      "id": "rss:nvidia-blog",
+      "type": "rss",
+      "name": "NVIDIA Blog",
+      "url": "https://blogs.nvidia.com/feed/",
+      "enabled": true
+    },
+    {
+      "id": "rss:semiwiki",
+      "type": "rss",
+      "name": "SemiWiki",
+      "url": "https://semiwiki.com/feed/",
+      "enabled": true
+    },
+    {
+      "id": "rss:servethehome",
+      "type": "rss",
+      "name": "ServeTheHome",
+      "url": "https://www.servethehome.com/feed/",
+      "enabled": true
+    }
+  ]
+}
