@@ -63,8 +63,8 @@ def iter_session_messages(sessions_dir: Path):
             content = message.get("content")
             if not isinstance(content, str):
                 continue
-            text = content.strip()
-            if not text:
+            text = content
+            if not text.strip():
                 continue
             yield path, item, message, text
 

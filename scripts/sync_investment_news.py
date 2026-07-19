@@ -1,9 +1,9 @@
-"""Auto-sync selected Investment News digests to ai-research notes and WeChat.
+"""Auto-sync selected Investment News digests to the frontier feed and WeChat.
 
 Runs independently of the Vite UI:
 - refreshes Investment News RSS + DeepSeek title translations
 - generates daily digests for AI / Semi / Macro
-- upserts them into the ai-research notes timeline (source=investment_news -> other)
+- upserts them into the dedicated ai-research frontier digest store
 - sends changed digests to the configured OpenClaw Weixin target
 """
 
@@ -309,15 +309,18 @@ def source_item_sort_value(item: dict) -> int:
     return (((month * 32 + day) * 24 + hour) * 60 + minute)
 
 
-def existing_investment_note(source_message_id: str) -> dict | None:
+def existing_investment_digest(source_key: str) -> dict | None:
     with app_main.get_connection() as conn:
         row = conn.execute(
-            "SELECT * FROM notes WHERE source = ? AND source_message_id = ?",
-            ("investment_news", source_message_id),
+            "SELECT * FROM investment_news_digests WHERE source_key = ?",
+            (source_key,),
         ).fetchone()
         if not row:
             return None
-        return app_main.note_to_dict(row)
+        result = dict(row)
+        result["source_items"] = app_main.json_list(result.pop("source_items_json", "[]"))
+        result["metadata"] = app_main.json_object(result.pop("metadata_json", "{}"))
+        return result
 
 
 def merge_source_items(*item_groups: list[dict]) -> list[dict]:
@@ -334,94 +337,85 @@ def merge_source_items(*item_groups: list[dict]) -> list[dict]:
     return sorted(merged, key=source_item_sort_value, reverse=True)
 
 
-def new_source_items(industry: dict, existing_note: dict | None) -> list[dict]:
+def new_source_items(industry: dict, existing_digest: dict | None) -> list[dict]:
     current_items = [source_item_payload(item) for item in digest_candidate_items(industry)]
-    if not existing_note:
+    if not existing_digest:
         return current_items
-    metadata = existing_note.get("metadata") if isinstance(existing_note.get("metadata"), dict) else {}
-    existing_items = metadata.get("source_items") if isinstance(metadata.get("source_items"), list) else []
+    existing_items = existing_digest.get("source_items") if isinstance(existing_digest.get("source_items"), list) else []
     if not existing_items:
         return []
     seen = {source_item_key(item) for item in existing_items if isinstance(item, dict)}
     return [item for item in current_items if source_item_key(item) not in seen]
 
 
-def ai_research_note_payload(industry: dict, digest: str, generated_at: str) -> tuple[str, dict]:
-    note_date = (generated_at or "")[:10] or date.today().isoformat()
+def investment_digest_payload(industry: dict, digest: str, generated_at: str) -> tuple[str, dict]:
+    digest_date = (generated_at or "")[:10] or date.today().isoformat()
     key = industry["key"]
     title = industry["name"]
     source_items = [source_item_payload(item) for item in digest_candidate_items(industry)]
-    raw_text = (
-        f"Investment News 今日要点 · {title} · {note_date}\n\n"
-        f"来源：AI Research / Investment News\n"
-        f"更新时间：{generated_at or note_date}\n\n"
-        f"{digest}"
-    )
-    source_message_id = source_message_id_for(industry, generated_at)
+    source_key = source_message_id_for(industry, generated_at)
     payload = {
-        "source": "investment_news",
-        "source_message_id": source_message_id,
-        "sender": "AI Research",
-        "conversation_id": "investment-news",
-        "raw_text": raw_text,
-        "normalized_text": raw_text,
-        "note_date": note_date,
-        "status": "raw_imported",
-        "ai_status": "pending",
-        "priority": "P3",
-        "title": title,
-        "summary": digest.splitlines()[0].lstrip("- ").strip() if digest.splitlines() else "",
-        "metadata": {
-            "source_app": "AI Research",
-            "source_section": "Investment News",
-            "industry_key": key,
-            "industry_name": industry["name"],
-            "generated_at": generated_at,
-            "timeline_row": "other",
-            "auto_sync": True,
-            "source_items": source_items,
-        },
+        "source_key": source_key,
+        "industry_key": key,
+        "industry_name": title,
+        "digest_date": digest_date,
+        "generated_at": generated_at or digest_date,
+        "digest_text": digest,
+        "source_items": source_items,
+        "metadata": {"source_app": "AI Research", "source_section": "Investment News", "auto_sync": True},
     }
-    return source_message_id, payload
+    return source_key, payload
 
 
-def upsert_ai_research_note(payload: dict, existing_note: dict | None, append_digest: str, generated_at: str) -> dict:
-    if not existing_note:
-        return app_main.create_note(payload)
-
-    existing_metadata = existing_note.get("metadata") if isinstance(existing_note.get("metadata"), dict) else {}
-    existing_items = existing_metadata.get("source_items") if isinstance(existing_metadata.get("source_items"), list) else []
-    payload_metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
-    payload_items = payload_metadata.get("source_items") if isinstance(payload_metadata.get("source_items"), list) else []
+def upsert_investment_digest(payload: dict, existing_digest: dict | None, append_digest: str, generated_at: str) -> dict:
+    existing_items = (
+        existing_digest.get("source_items")
+        if existing_digest and isinstance(existing_digest.get("source_items"), list)
+        else []
+    )
+    payload_items = payload.get("source_items") if isinstance(payload.get("source_items"), list) else []
     merged_items = merge_source_items(existing_items, payload_items)
-
-    if not append_digest.strip():
-        return app_main.update_note(existing_note["id"], {
-            "metadata": {
-                "generated_at": generated_at,
-                "source_items": merged_items,
-                "incremental_sync": True,
-            },
-        }) or existing_note
-
-    raw_text = str(existing_note.get("raw_text") or "").rstrip()
-    next_raw_text = (
-        f"{raw_text}\n\n"
-        f"增量更新：{generated_at}\n\n"
-        f"{append_digest.strip()}"
-    ).strip()
-    return app_main.update_note(existing_note["id"], {
-        "raw_text": next_raw_text,
-        "normalized_text": next_raw_text,
-        "status": "raw_imported",
-        "ai_status": "pending",
-        "metadata": {
-            "generated_at": generated_at,
-            "source_items": merged_items,
-            "incremental_sync": True,
-            "last_incremental_at": generated_at,
-        },
-    }) or existing_note
+    current_text = str(existing_digest.get("digest_text") or "").rstrip() if existing_digest else ""
+    next_text = current_text
+    if append_digest.strip():
+        next_text = (
+            f"{current_text}\n\n增量更新：{generated_at}\n\n{append_digest.strip()}"
+            if current_text else append_digest.strip()
+        )
+    source_key = str(payload["source_key"])
+    digest_id = f"investment-digest:{hashlib.sha256(source_key.encode('utf-8')).hexdigest()[:20]}"
+    metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    with app_main.get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO investment_news_digests (
+              id, source_key, industry_key, industry_name, digest_date,
+              generated_at, digest_text, source_items_json, metadata_json, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(source_key) DO UPDATE SET
+              industry_key = excluded.industry_key,
+              industry_name = excluded.industry_name,
+              digest_date = excluded.digest_date,
+              generated_at = excluded.generated_at,
+              digest_text = excluded.digest_text,
+              source_items_json = excluded.source_items_json,
+              metadata_json = excluded.metadata_json,
+              updated_at = CURRENT_TIMESTAMP
+            """,
+            (
+                digest_id,
+                source_key,
+                payload.get("industry_key") or "",
+                payload.get("industry_name") or "",
+                payload.get("digest_date") or date.today().isoformat(),
+                generated_at,
+                next_text,
+                json.dumps(merged_items, ensure_ascii=False),
+                json.dumps(metadata, ensure_ascii=False),
+            ),
+        )
+    return existing_investment_digest(source_key) or {"id": digest_id, **payload, "source_items": merged_items}
 
 
 def openclaw_target() -> dict:
@@ -812,21 +806,21 @@ def run_once(send: bool = True, dry_run_send: bool = False) -> dict:
         if not industry or not candidate_items:
             results.append({"key": key, "status": "skipped", "reason": "no_items"})
             continue
-        source_message_id = source_message_id_for(industry, generated_at)
-        existing_note = existing_investment_note(source_message_id)
-        incremental_items = new_source_items(industry, existing_note)
-        if existing_note and not incremental_items:
-            source_message_id, payload = ai_research_note_payload(industry, "", generated_at)
-            note = upsert_ai_research_note(payload, existing_note, "", generated_at)
+        source_key = source_message_id_for(industry, generated_at)
+        existing_digest = existing_investment_digest(source_key)
+        incremental_items = new_source_items(industry, existing_digest)
+        if existing_digest and not incremental_items:
+            source_key, payload = investment_digest_payload(industry, "", generated_at)
+            stored_digest = upsert_investment_digest(payload, existing_digest, "", generated_at)
             results.append({
                 "key": key,
                 "status": "unchanged",
                 "reason": "no_new_items",
-                "note_id": note.get("id"),
+                "digest_id": stored_digest.get("id"),
             })
             continue
 
-        digest_industry = industry if not existing_note else {**industry, "items": incremental_items}
+        digest_industry = industry if not existing_digest else {**industry, "items": incremental_items}
         digest = call_digest_llm(cfg, digest_industry)
         if not digest.strip():
             results.append({
@@ -835,14 +829,14 @@ def run_once(send: bool = True, dry_run_send: bool = False) -> dict:
                 "reason": "no_digest_after_filter",
             })
             continue
-        source_message_id, payload = ai_research_note_payload(digest_industry, digest, generated_at)
-        note = upsert_ai_research_note(payload, existing_note, digest, generated_at)
+        source_key, payload = investment_digest_payload(digest_industry, digest, generated_at)
+        stored_digest = upsert_investment_digest(payload, existing_digest, digest, generated_at)
         push_item = enqueue_push(state, push_message_id_for(industry, generated_at), digest_industry, digest, generated_at)
         results.append({
             "key": key,
-            "status": "created" if not existing_note else "appended",
-            "new_items": len(incremental_items) if existing_note else len(candidate_items),
-            "note_id": note.get("id"),
+            "status": "created" if not existing_digest else "appended",
+            "new_items": len(incremental_items) if existing_digest else len(candidate_items),
+            "digest_id": stored_digest.get("id"),
             "push_status": push_item.get("status", "pending"),
         })
 

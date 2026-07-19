@@ -18,6 +18,23 @@ function Write-AppLog {
 
 Set-Location $root
 
+$frontendRoot = Join-Path $root "frontend"
+$distIndex = Join-Path $frontendRoot "dist\index.html"
+$frontendInputs = @(
+    Get-ChildItem -Path (Join-Path $frontendRoot "src") -Recurse -File
+    Get-Item -LiteralPath (Join-Path $frontendRoot "index.html")
+    Get-Item -LiteralPath (Join-Path $frontendRoot "package.json")
+)
+$latestFrontendInput = $frontendInputs | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$frontendBuildRequired = -not (Test-Path -LiteralPath $distIndex)
+if (-not $frontendBuildRequired) {
+    $frontendBuildRequired = $latestFrontendInput.LastWriteTime -gt (Get-Item -LiteralPath $distIndex).LastWriteTime
+}
+if ($frontendBuildRequired) {
+    Write-AppLog "Frontend sources are newer than dist; rebuilding."
+    & (Join-Path $PSScriptRoot "build_frontend.ps1")
+}
+
 $listener = Get-NetTCPConnection -LocalAddress $hostAddress -LocalPort $port -State Listen -ErrorAction SilentlyContinue
 if ($listener) {
     Write-AppLog "Port $port is already listening by PID $($listener.OwningProcess); skip start."

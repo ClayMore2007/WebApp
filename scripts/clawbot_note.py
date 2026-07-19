@@ -26,17 +26,17 @@ def read_message(args: argparse.Namespace) -> str:
     if not data:
         return ""
     if b"\x00" in data[:64]:
-        return data.decode("utf-16-le", errors="replace").strip()
+        return data.decode("utf-16-le", errors="replace")
     for encoding in ("utf-8-sig", "gb18030"):
         try:
-            return data.decode(encoding).strip()
+            return data.decode(encoding)
         except UnicodeDecodeError:
             continue
-    return data.decode("utf-8", errors="replace").strip()
+    return data.decode("utf-8", errors="replace")
 
 
 def strip_note_prefix(text: str) -> str:
-    return NOTE_PREFIX_RE.sub("", text or "", count=1).strip()
+    return NOTE_PREFIX_RE.sub("", text or "", count=1)
 
 
 def extract_priority(text: str) -> tuple[str, str]:
@@ -50,9 +50,7 @@ def extract_priority(text: str) -> tuple[str, str]:
             found_marker = True
         return match.group(1)
 
-    cleaned = PRIORITY_MARKER_RE.sub(replace_marker, text or "").strip()
-    cleaned = re.sub(r"\s+([，。,.；;:：])", r"\1", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = PRIORITY_MARKER_RE.sub(replace_marker, text or "")
     return cleaned, priority
 
 

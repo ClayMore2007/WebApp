@@ -1,17 +1,23 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import re
 import sqlite3
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "data" / "app.db"
+SCHEMA_PATH = ROOT / "backend" / "app" / "db" / "schema.sql"
+_MIGRATED_DATABASES: set[Path] = set()
+sys.path.insert(0, str(ROOT))
+
+from backend.app.db.migrations import apply_migrations  # noqa: E402
 try:
     LOCAL_TZ = ZoneInfo("Asia/Shanghai")
 except ZoneInfoNotFoundError:
@@ -21,6 +27,10 @@ except ZoneInfoNotFoundError:
 def clean_text(value: str) -> str:
     value = (value or "").encode("utf-8", errors="replace").decode("utf-8")
     return re.sub(r"\s+", " ", value or "").strip()
+
+
+def preserve_text(value: str) -> str:
+    return (value or "").encode("utf-8", errors="replace").decode("utf-8")
 
 
 def normalize_priority(value: str) -> str:
@@ -45,22 +55,23 @@ def local_today() -> str:
 
 
 def ensure_notes_schema(conn: sqlite3.Connection) -> None:
-    schema = (ROOT / "backend" / "app" / "db" / "schema.sql").read_text(encoding="utf-8")
-    conn.executescript(schema)
-    existing_columns = {row[1] for row in conn.execute("PRAGMA table_info(notes)")}
-    if "priority" not in existing_columns:
-        conn.execute("ALTER TABLE notes ADD COLUMN priority TEXT NOT NULL DEFAULT 'P5'")
+    database_path = DB_PATH.resolve()
+    if database_path in _MIGRATED_DATABASES:
+        return
+    apply_migrations(conn, SCHEMA_PATH)
+    _MIGRATED_DATABASES.add(database_path)
 
 
 def ingest_note(args: argparse.Namespace) -> dict:
-    text = clean_text(args.text)
-    if not text:
+    raw_text = preserve_text(args.text)
+    normalized_text = clean_text(raw_text)
+    if not normalized_text:
         raise SystemExit("note text is required")
 
     source = args.source.strip() or "manual"
     source_message_id = args.source_message_id.strip()
     priority = normalize_priority(getattr(args, "priority", ""))
-    content_hash = note_hash(text, source, source_message_id)
+    content_hash = note_hash(raw_text, source, source_message_id)
     note_id = note_id_for(content_hash)
     metadata = {
         "ingest_tool": "scripts/ingest_note.py",
@@ -68,7 +79,7 @@ def ingest_note(args: argparse.Namespace) -> dict:
     if args.metadata:
         metadata.update(json.loads(args.metadata))
 
-    with sqlite3.connect(DB_PATH) as conn:
+    with closing(sqlite3.connect(DB_PATH)) as conn, conn:
         conn.row_factory = sqlite3.Row
         ensure_notes_schema(conn)
         if source_message_id:
@@ -91,7 +102,7 @@ def ingest_note(args: argparse.Namespace) -> dict:
                 ORDER BY received_at DESC
                 LIMIT 1
                 """,
-                (clean_text(text),),
+                (normalized_text,),
             ).fetchone()
             if existing:
                 return {"id": existing["id"], "deduped": True}
@@ -111,8 +122,8 @@ def ingest_note(args: argparse.Namespace) -> dict:
                 source_message_id or None,
                 args.sender,
                 args.conversation_id,
-                text,
-                clean_text(text),
+                raw_text,
+                normalized_text,
                 args.note_date or local_today(),
                 args.received_at or utc_now(),
                 "raw_imported",

@@ -6,6 +6,8 @@ data/cache/
 data/*.jsonl
 data/*_state.json
 data/investment_news_cache/
+data/market_cache/
+homepage/
 __pycache__/
 .venv/
 node_modules/
