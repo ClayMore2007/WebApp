@@ -1,5 +1,6 @@
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS sources (
   id TEXT PRIMARY KEY,
@@ -61,6 +62,7 @@ CREATE TABLE IF NOT EXISTS stock_master (
   board TEXT NOT NULL DEFAULT '',
   industry TEXT NOT NULL DEFAULT '',
   pinyin_initials TEXT NOT NULL DEFAULT '',
+  pinyin_aliases TEXT NOT NULL DEFAULT '',
   search_text TEXT NOT NULL DEFAULT '',
   source TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -76,8 +78,8 @@ CREATE TABLE IF NOT EXISTS graph_edges (
   confidence TEXT NOT NULL DEFAULT 'medium',
   review_status TEXT NOT NULL DEFAULT 'confirmed',
   metadata_json TEXT NOT NULL DEFAULT '{}',
-  FOREIGN KEY (source) REFERENCES graph_nodes(id),
-  FOREIGN KEY (target) REFERENCES graph_nodes(id)
+  FOREIGN KEY (source) REFERENCES graph_nodes(id) ON DELETE CASCADE,
+  FOREIGN KEY (target) REFERENCES graph_nodes(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS evidence_sources (
@@ -102,8 +104,8 @@ CREATE TABLE IF NOT EXISTS node_evidence (
   reviewed_at TEXT,
   expires_at TEXT,
   metadata_json TEXT NOT NULL DEFAULT '{}',
-  FOREIGN KEY (node_id) REFERENCES graph_nodes(id),
-  FOREIGN KEY (source_id) REFERENCES evidence_sources(id)
+  FOREIGN KEY (node_id) REFERENCES graph_nodes(id) ON DELETE CASCADE,
+  FOREIGN KEY (source_id) REFERENCES evidence_sources(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS relation_evidence (
@@ -117,8 +119,8 @@ CREATE TABLE IF NOT EXISTS relation_evidence (
   reviewed_at TEXT,
   expires_at TEXT,
   metadata_json TEXT NOT NULL DEFAULT '{}',
-  FOREIGN KEY (edge_id) REFERENCES graph_edges(id),
-  FOREIGN KEY (source_id) REFERENCES evidence_sources(id)
+  FOREIGN KEY (edge_id) REFERENCES graph_edges(id) ON DELETE CASCADE,
+  FOREIGN KEY (source_id) REFERENCES evidence_sources(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS agent_tasks (
@@ -134,7 +136,7 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
   depends_on TEXT,
   summary TEXT NOT NULL DEFAULT '',
   metadata_json TEXT NOT NULL DEFAULT '{}',
-  FOREIGN KEY (node_id) REFERENCES graph_nodes(id)
+  FOREIGN KEY (node_id) REFERENCES graph_nodes(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS notes (
@@ -174,7 +176,7 @@ CREATE TABLE IF NOT EXISTS note_ai_outputs (
   confidence TEXT NOT NULL DEFAULT 'medium',
   raw_response_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (note_id) REFERENCES notes(id)
+  FOREIGN KEY (note_id) REFERENCES notes(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS note_links (
@@ -185,8 +187,8 @@ CREATE TABLE IF NOT EXISTS note_links (
   confidence TEXT NOT NULL DEFAULT 'candidate',
   review_status TEXT NOT NULL DEFAULT 'pending',
   metadata_json TEXT NOT NULL DEFAULT '{}',
-  FOREIGN KEY (note_id) REFERENCES notes(id),
-  FOREIGN KEY (node_id) REFERENCES graph_nodes(id)
+  FOREIGN KEY (note_id) REFERENCES notes(id) ON DELETE CASCADE,
+  FOREIGN KEY (node_id) REFERENCES graph_nodes(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS note_ingest_logs (
@@ -197,7 +199,46 @@ CREATE TABLE IF NOT EXISTS note_ingest_logs (
   status TEXT NOT NULL DEFAULT 'received',
   error TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (note_id) REFERENCES notes(id)
+  FOREIGN KEY (note_id) REFERENCES notes(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS note_overview_analyses (
+  id TEXT PRIMARY KEY,
+  notes_signature TEXT NOT NULL,
+  note_count INTEGER NOT NULL DEFAULT 0,
+  provider TEXT NOT NULL DEFAULT 'deepseek',
+  model TEXT NOT NULL DEFAULT '',
+  analysis_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS investment_news_item_analysis (
+  id TEXT PRIMARY KEY,
+  source_url TEXT NOT NULL DEFAULT '',
+  item_text TEXT NOT NULL DEFAULT '',
+  source_title TEXT NOT NULL DEFAULT '',
+  source_summary TEXT NOT NULL DEFAULT '',
+  article_text TEXT NOT NULL DEFAULT '',
+  article_status TEXT NOT NULL DEFAULT '',
+  article_error TEXT NOT NULL DEFAULT '',
+  analysis_json TEXT NOT NULL DEFAULT '{}',
+  request_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS investment_news_digests (
+  id TEXT PRIMARY KEY,
+  source_key TEXT NOT NULL UNIQUE,
+  industry_key TEXT NOT NULL DEFAULT '',
+  industry_name TEXT NOT NULL DEFAULT '',
+  digest_date TEXT NOT NULL,
+  generated_at TEXT NOT NULL DEFAULT '',
+  digest_text TEXT NOT NULL DEFAULT '',
+  source_items_json TEXT NOT NULL DEFAULT '[]',
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_graph_nodes_type ON graph_nodes(type);
@@ -223,3 +264,6 @@ CREATE INDEX IF NOT EXISTS idx_notes_content_hash ON notes(content_hash);
 CREATE INDEX IF NOT EXISTS idx_note_ai_outputs_note ON note_ai_outputs(note_id);
 CREATE INDEX IF NOT EXISTS idx_note_links_note ON note_links(note_id);
 CREATE INDEX IF NOT EXISTS idx_note_links_node ON note_links(node_id);
+CREATE INDEX IF NOT EXISTS idx_note_overview_created ON note_overview_analyses(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_investment_news_item_analysis_url ON investment_news_item_analysis(source_url);
+CREATE INDEX IF NOT EXISTS idx_investment_news_digests_date ON investment_news_digests(digest_date DESC, industry_key);

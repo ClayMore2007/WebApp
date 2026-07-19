@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
+import { api, apiPost } from './api/client.js';
+import { APP_NAV_ITEMS, APP_VIEW_META, updateViewLocation, viewFromLocation } from './app/navigation.js';
+import KlinePage from './features/market/KlinePage.jsx';
+import LandingPage from './features/landing/LandingPage.jsx';
 import './styles.css';
 
 const LANES = [
@@ -39,6 +43,7 @@ const CHAIN_COLOR_SWATCHES = [
 function defaultLanePrefs() {
   return {
     labels: Object.fromEntries(LANES.map((lane) => [lane.id, lane.label])),
+    laneLabelsByChain: {},
     customLanes: [],
     customLanesByChain: {},
     deleteSymbol: '−',
@@ -53,8 +58,13 @@ function readLanePrefs() {
   try {
     const saved = JSON.parse(window.localStorage.getItem(LANE_PREFS_KEY) || '{}');
     const defaults = defaultLanePrefs();
+    const baseLaneIds = new Set(LANES.map((lane) => lane.id));
+    const customLabels = Object.fromEntries(
+      Object.entries(saved.labels || {}).filter(([laneId]) => !baseLaneIds.has(laneId)),
+    );
     return {
-      labels: { ...defaults.labels, ...(saved.labels || {}) },
+      labels: { ...defaults.labels, ...customLabels },
+      laneLabelsByChain: saved.laneLabelsByChain && typeof saved.laneLabelsByChain === 'object' ? saved.laneLabelsByChain : defaults.laneLabelsByChain,
       customLanes: defaults.customLanes,
       customLanesByChain: saved.customLanesByChain && typeof saved.customLanesByChain === 'object' ? saved.customLanesByChain : defaults.customLanesByChain,
       deleteSymbol: saved.deleteSymbol || defaults.deleteSymbol,
@@ -152,7 +162,6 @@ function deleteKindLabel(item) {
 }
 
 function isDualInnovationCompany(item) {
-  if (item?.type !== 'company') return false;
   return Boolean(dualInnovationTag(item));
 }
 
@@ -176,13 +185,26 @@ function isNotStartedCompany(item) {
 
 function companyNameClass(item) {
   return [
-    isDualInnovationCompany(item) ? 'dualInnovationName' : '',
+    innovationNameClass(item),
     isHoldingCompany(item) ? 'companyHoldingName' : '',
   ].filter(Boolean).join(' ');
 }
 
+function innovationNameClass(item) {
+  const tag = dualInnovationTag(item);
+  if (tag === '科创') return 'sciTechInnovationName';
+  if (tag === '创业') return 'growthEnterpriseName';
+  return '';
+}
+
+function innovationNameColor(tag) {
+  if (tag === '科创') return '#6c6f73';
+  if (tag === '创业') return '#a2a6ac';
+  return undefined;
+}
+
 function dualInnovationTag(item) {
-  if (item?.type !== 'company') return '';
+  if (!item) return '';
   const metadata = itemMetadata(item);
   const board = String(metadata.board || '');
   const ticker = String(metadata.ticker || metadata.stock_code || '').toUpperCase();
@@ -198,6 +220,7 @@ function normalizeSharedKey(value) {
 
 function sharedEntityKeys(item) {
   if (!item) return [];
+  if (item.type !== 'company') return [];
   const metadata = itemMetadata(item);
   return [
     item.entity_id ? `entity:${item.entity_id}` : '',
@@ -296,26 +319,6 @@ function evidenceTone(evidence) {
 
 function evidenceLabel(evidence) {
   return EVIDENCE_LABELS[evidenceTone(evidence)] || '未核验';
-}
-
-async function api(path, init) {
-  const response = await fetch(path, init);
-  if (!response.ok) {
-    throw new Error(await response.text());
-  }
-  return response.json();
-}
-
-async function apiPost(path, payload) {
-  const response = await fetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  if (!response.ok) {
-    throw new Error(await response.text());
-  }
-  return response.json();
 }
 
 function customId(type) {
@@ -614,6 +617,113 @@ function stockSearchResults(themes, query, lanes = LANES) {
     .slice(0, 12);
 }
 
+function industryResultsForNoteLabel(themes, label, lanes = LANES) {
+  const normalize = (value) => String(value || '')
+    .toLowerCase()
+    .replace(/[\s·，。！？、：:；;（）()【】\[\]《》<>“”'"—_-]+/g, '');
+  const noteText = normalize(label);
+  const coreText = (value) => normalize(value)
+    .replace(/^ai/, '')
+    .replace(/\d{2,4}年/g, '')
+    .replace(/\d{1,2}月(?:上旬|中旬|下旬|月初|月底)?/g, '')
+    .replace(/\d{1,2}[日号]/g, '')
+    .replace(/(?:高|中|低|底)?(?:风险|机会|机遇)/g, '')
+    .replace(/产业链|大板块|板块|产业|主题|环节/g, '')
+    .replace(/上市|预警|提示|概念|关注|相关/g, '');
+  const noteCore = coreText(label);
+  if (!noteText) return null;
+  const candidates = [];
+  const addCandidate = (item, kind, expansionKeys, kindRank) => {
+    const itemText = normalize(itemLabel(item));
+    const itemCore = coreText(itemLabel(item));
+    if (itemText.length < 2) return;
+    const exact = itemText === noteText;
+    const itemInNote = noteText.includes(itemText);
+    const noteInItem = noteText.length >= 2 && itemText.includes(noteText);
+    const coreExact = noteCore.length >= 2 && itemCore === noteCore;
+    const coreItemInNote = itemCore.length >= 2 && noteCore.includes(itemCore);
+    const coreNoteInItem = noteCore.length >= 2 && itemCore.includes(noteCore);
+    if (!exact && !itemInNote && !noteInItem && !coreExact && !coreItemInNote && !coreNoteInItem) return;
+    candidates.push({
+      item,
+      kind,
+      nodeIds: [item.id],
+      expansionKeys,
+      matchRank: exact ? 0 : coreExact ? 1 : itemInNote ? 2 : noteInItem ? 3 : coreItemInNote ? 4 : 5,
+      labelLength: itemCore.length || itemText.length,
+      kindRank,
+    });
+  };
+  themes.forEach((theme) => {
+    addCandidate(theme, '主题', [`theme:${theme.id}`], 3);
+    theme.chains.forEach((chain) => {
+      addCandidate(chain, '板块', [`theme:${theme.id}`, ...keysForChain(chain, lanes)], 0);
+      chain.stages.forEach((stage) => {
+        addCandidate(stage, '产业', [
+          `theme:${theme.id}`,
+          `chain:${chain.id}`,
+          ...keysForStage(stage, lanes),
+        ], 1);
+        Object.entries(stage.lanes).forEach(([laneId, segments]) => {
+          segments.forEach((segment) => {
+            if (segment.kind !== 'direct') {
+              addCandidate(segment, '环节', [
+                `theme:${theme.id}`,
+                `chain:${chain.id}`,
+                `stage:${stage.id}`,
+                `lane:${stage.id}:${laneId}`,
+                `segment:${segment.id}`,
+              ], 2);
+            }
+            (segment.companies || []).forEach((company) => {
+              addCandidate(company, '公司', [
+                `theme:${theme.id}`,
+                ...keysForChain(chain, lanes),
+                `stage:${stage.id}`,
+                `lane:${stage.id}:${laneId}`,
+                `segment:${segment.id}`,
+              ], 4);
+            });
+          });
+        });
+      });
+    });
+  });
+  const sorted = candidates.sort((a, b) => (
+    a.matchRank - b.matchRank
+    || b.labelLength - a.labelLength
+    || a.kindRank - b.kindRank
+  ));
+  return sorted.filter((candidate, index) => (
+    sorted.findIndex((item) => item.item.id === candidate.item.id) === index
+  ));
+}
+
+function industryResultForNoteLabel(themes, label, lanes = LANES) {
+  return industryResultsForNoteLabel(themes, label, lanes)[0] || null;
+}
+
+function industryCycleSearchOptions(themes) {
+  const options = new Map();
+  const add = (item, kind, path) => {
+    const label = String(itemLabel(item) || '').trim();
+    if (!label) return;
+    const key = `${kind}:${label}`;
+    if (!options.has(key)) options.set(key, { label, kind, path });
+  };
+  themes.forEach((theme) => theme.chains.forEach((chain) => chain.stages.forEach((stage) => {
+    const basePath = `${itemLabel(theme)} / ${itemLabel(chain)}`;
+    add(stage, '产业环节', `${basePath} / ${itemLabel(stage)}`);
+    Object.values(stage.lanes).flat().forEach((segment) => {
+      if (segment.kind !== 'direct') add(segment, '细分内容', `${basePath} / ${itemLabel(stage)} / ${itemLabel(segment)}`);
+      (segment.companies || []).forEach((company) => add(company, '公司', `${basePath} / ${itemLabel(company)}`));
+    });
+  })));
+  return Array.from(options.values()).sort((a, b) => (
+    a.kind.localeCompare(b.kind, 'zh-Hans-CN') || a.label.localeCompare(b.label, 'zh-Hans-CN')
+  ));
+}
+
 function findSelection(themes, selectedId) {
   if (!themes.length) return null;
   if (!selectedId) {
@@ -737,9 +847,10 @@ function buildIndustryMap(graph, lanesConfig = LANES) {
             directCompaniesByLane.set(lane, list);
           });
           directCompaniesByLane.forEach((companies, lane) => {
+            const directGroupLabels = itemMetadata(stage).direct_group_labels || {};
             lanes[lane].push({
               id: `${stage.id}:${lane}:direct-companies`,
-              label: `${itemLabel(stage)}公司`,
+              label: directGroupLabels[lane] || `${itemLabel(stage)}公司`,
               parent_id: stage.id,
               metadata: { lane },
               focus_score: stage.focus_score,
@@ -822,7 +933,7 @@ function useDisclosure(defaultOpenKeys, storageKey = '') {
 }
 
 function CollapseButton({ open }) {
-  return <span className="collapseIcon">{open ? '▾' : '▸'}</span>;
+  return <span className="collapseIcon" aria-hidden="true">{open ? '▾' : '▸'}</span>;
 }
 
 function AddControl({ label, onAdd }) {
@@ -978,7 +1089,7 @@ function stockMetadataFromIndex(stock) {
   };
 }
 
-function InlineEditableText({ as: Tag = 'span', value, onCommit, children, className = '', title = '双击修改', stockIndex = false }) {
+function InlineEditableText({ as: Tag = 'span', value, onCommit, children, className = '', style, title = '双击修改', stockIndex = false }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [stockOptions, setStockOptions] = useState([]);
@@ -1107,6 +1218,7 @@ function InlineEditableText({ as: Tag = 'span', value, onCommit, children, class
     <Tag
       ref={editRef}
       className={`renameText ${className}`.trim()}
+      style={style}
       title={title}
       onDoubleClick={(event) => {
         event.preventDefault();
@@ -1126,12 +1238,13 @@ function InlineEditableText({ as: Tag = 'span', value, onCommit, children, class
   );
 }
 
-function RenameText({ as: Tag = 'span', item, onRename, children, className = '' }) {
+function RenameText({ as: Tag = 'span', item, onRename, children, className = '', style }) {
   return (
     <InlineEditableText
       as={Tag}
       value={itemLabel(item)}
       className={className}
+      style={style}
       title="双击重命名"
       stockIndex={item?.type === 'company'}
       onCommit={(label, stock) => onRename(item, label, stock)}
@@ -1215,6 +1328,27 @@ function ImportanceValue({ importance }) {
   );
 }
 
+function TimelineImportanceControl({ importance, label, onChange }) {
+  return (
+    <span className={`cardImportanceSelect timelineImportanceControl priority-${importance}`} title={`时间轴分级 ${importanceLabel(importance)}`}>
+      <select
+        aria-label={label}
+        value={importance}
+        onPointerDown={(event) => event.stopPropagation()}
+        onClick={(event) => event.stopPropagation()}
+        onDoubleClick={(event) => event.stopPropagation()}
+        onChange={(event) => {
+          event.stopPropagation();
+          onChange(event.target.value);
+        }}
+      >
+        {IMPORTANCE_LEVELS.map((level) => <option key={level.id} value={level.id}>{level.label}</option>)}
+      </select>
+      <span className="priorityDot" aria-hidden="true"><span /></span>
+    </span>
+  );
+}
+
 function EvidenceBadge({ evidence }) {
   const count = Number(evidence?.count || 0);
   return (
@@ -1231,10 +1365,15 @@ function CompanyCard({ company, onSelect, selectedId, searchFocusedIds, onDelete
   const watch = metadata.watch_status;
   const importance = importanceLevel(company);
   const searchFocused = searchFocusedIds?.includes(company.id);
-  const nameClass = companyNameClass(company);
+  const innovationTag = dualInnovationTag(company);
+  const dualInnovation = Boolean(innovationTag);
+  const nameClass = isHoldingCompany(company) ? 'companyHoldingName' : '';
   return (
     <article
-      className={`companyCard company-${companyTone(company)} importance-${importance} ${selectedId === company.id ? 'selectedItem' : ''} ${searchFocused ? 'searchFocused' : ''} ${dragging ? 'companyDragging' : ''}`}
+      role="button"
+      tabIndex={0}
+      aria-label={`查看 ${itemLabel(company)}`}
+      className={`companyCard company-${companyTone(company)} importance-${importance} ${dualInnovation ? 'dualInnovationCompany' : ''} ${selectedId === company.id ? 'selectedItem' : ''} ${searchFocused ? 'searchFocused' : ''} ${dragging ? 'companyDragging' : ''}`}
       data-node-id={company.id}
       draggable
       onDragStart={(event) => {
@@ -1249,11 +1388,25 @@ function CompanyCard({ company, onSelect, selectedId, searchFocusedIds, onDelete
         onDragEnd?.();
       }}
       onClick={() => onSelect(company.id)}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        onSelect(company.id);
+      }}
     >
       <div className="companyMain">
         <CardImportanceSelect company={company} onChange={onImportanceChange} />
         <span className="companyText">
-          <RenameText as="b" item={company} onRename={onRename} className={nameClass}>{itemLabel(company)}</RenameText>
+          <RenameText
+            as="b"
+            item={company}
+            onRename={onRename}
+            className={nameClass}
+            style={dualInnovation ? { color: innovationNameColor(innovationTag) } : undefined}
+          >
+            {itemLabel(company)}
+          </RenameText>
           <span>{ticker || watch || company.cycle_status}</span>
         </span>
       </div>
@@ -1296,6 +1449,7 @@ function SegmentBlock({ segment, open, onToggle, laneTone, onSelect, selectedId,
     >
       <button
         className="stageHead"
+        aria-expanded={open}
         draggable
         onDragStart={(event) => {
           if (!isMovableSegmentCard(segment)) {
@@ -1344,8 +1498,8 @@ function StagePanel({ stage, disclosure, lanes, onSelect, selectedId, searchFocu
   const stageKeys = keysForStage(stage, lanes);
   const searchFocused = searchFocusedIds?.includes(stage.id);
   return (
-    <section className={`industryStage ${selectedId === stage.id ? 'selectedItem' : ''} ${searchFocused ? 'searchFocused' : ''}`} data-node-id={stage.id}>
-      <button className="industryStageHead" onClick={() => { onSelect(stage.id); disclosure.setKeys(stageKeys, !stageOpen); }}>
+    <section className={`industryStage ${stageOpen ? 'industry-stage-open' : 'industry-stage-closed'} ${selectedId === stage.id ? 'selectedItem' : ''} ${searchFocused ? 'searchFocused' : ''}`} data-node-id={stage.id}>
+      <button className="industryStageHead" aria-expanded={stageOpen} onClick={() => { onSelect(stage.id); disclosure.setKeys(stageKeys, !stageOpen); }}>
         <CollapseButton open={stageOpen} />
         <RenameText item={stage} onRename={onRename}>{itemLabel(stage)}</RenameText>
         <HeaderActions>
@@ -1470,7 +1624,7 @@ function ChainSection({ chain, disclosure, lanes, customLanes, hiddenLaneIds, ch
       style={chainStyle}
       data-node-id={chain.id}
     >
-      <button className="chainBar" onClick={() => { onSelect(chain.id); toggleChain(); }}>
+      <button className="chainBar" aria-expanded={chainOpen} onClick={() => { onSelect(chain.id); toggleChain(); }}>
         <CollapseButton open={chainOpen} />
         <RenameText item={chain} onRename={onRename}>{itemLabel(chain)}</RenameText>
         <small>{chain.stages.length} 层 · {chainSegmentCount(chain)} 环节 · {chainCompanyCount(chain)} 公司</small>
@@ -1494,7 +1648,7 @@ function ChainSection({ chain, disclosure, lanes, customLanes, hiddenLaneIds, ch
                 lane={lane}
                 deleteSymbol={deleteSymbol}
                 onDeleteLane={() => onDeleteLane(chain, lane, visibleLanes)}
-                onRenameLane={onRenameLane}
+                onRenameLane={(laneToRename, label) => onRenameLane(chain, laneToRename, label)}
                 onCustomizeDeleteSymbol={onCustomizeDeleteSymbol}
               />
             ))}
@@ -1510,7 +1664,7 @@ function ChainSection({ chain, disclosure, lanes, customLanes, hiddenLaneIds, ch
   );
 }
 
-function IndustryMap({ themes, lanes, customLanesByChain, hiddenLaneIdsByChain, chainColors, deleteSymbol, expansionTarget, onExpansionStateChange, onSelect, selectedId, searchFocusedIds, onAdd, onDelete, onRename, onRenameLane, onAddLane, onDeleteLane, onChainColorChange, onCustomizeDeleteSymbol, onImportanceChange, onCompanyMove, onSegmentMove }) {
+function IndustryMap({ themes, lanes, laneLabelsByChain, customLanesByChain, hiddenLaneIdsByChain, chainColors, deleteSymbol, expansionTarget, onExpansionStateChange, onSelect, selectedId, searchFocusedIds, onAdd, onDelete, onRename, onRenameLane, onAddLane, onDeleteLane, onChainColorChange, onCustomizeDeleteSymbol, onImportanceChange, onCompanyMove, onSegmentMove }) {
   const [draggingCompany, setDraggingCompany] = useState(null);
   const [dropTargetId, setDropTargetId] = useState('');
   const [draggingSegment, setDraggingSegment] = useState(null);
@@ -1518,8 +1672,12 @@ function IndustryMap({ themes, lanes, customLanesByChain, hiddenLaneIdsByChain, 
   const draggingCompanyId = draggingCompany?.id || '';
   const draggingSegmentId = draggingSegment?.id || '';
   const draggingAny = Boolean(draggingCompanyId || draggingSegmentId);
+  const lanesForChain = (chain) => {
+    const labels = laneLabelsByChain[chain.id] || {};
+    return lanes.map((lane) => ({ ...lane, label: labels[lane.id] || lane.label }));
+  };
   const visibleLanesForChain = (chain) => {
-    const chainLanes = [...lanes, ...(customLanesByChain[chain.id] || [])];
+    const chainLanes = [...lanesForChain(chain), ...(customLanesByChain[chain.id] || [])];
     const hidden = hiddenLaneIdsByChain[chain.id] || [];
     return chainLanes.filter((lane) => !hidden.includes(lane.id));
   };
@@ -1532,14 +1690,18 @@ function IndustryMap({ themes, lanes, customLanesByChain, hiddenLaneIdsByChain, 
     return keys;
   }, [themes]);
   const disclosure = useDisclosure(defaultOpenKeys, INDUSTRY_DISCLOSURE_STORAGE_KEY);
+  const handledExpansionNonceRef = useRef(null);
   const allKeys = useMemo(() => themes.flatMap((theme) => [
     `theme:${theme.id}`,
     ...theme.chains.flatMap((chain) => keysForChain(chain, visibleLanesForChain(chain))),
-  ]), [themes, lanes, customLanesByChain, hiddenLaneIdsByChain]);
+  ]), [themes, lanes, laneLabelsByChain, customLanesByChain, hiddenLaneIdsByChain]);
 
   useEffect(() => {
     if (!expansionTarget || !allKeys.length) return;
+    if (handledExpansionNonceRef.current === expansionTarget.nonce) return;
+    handledExpansionNonceRef.current = expansionTarget.nonce;
     if (expansionTarget.keys) {
+      if (expansionTarget.exclusive) disclosure.setAll(allKeys, false);
       disclosure.setKeys(expansionTarget.keys, true);
       return;
     }
@@ -1609,7 +1771,7 @@ function IndustryMap({ themes, lanes, customLanesByChain, hiddenLaneIdsByChain, 
         }
         return (
           <section className="themeSection" key={theme.id} data-node-id={theme.id}>
-            <button className={`themeBar ${darkThemeBar ? 'themeBarDark' : ''} ${selectedId === theme.id ? 'selectedItem' : ''} ${searchFocusedIds?.includes(theme.id) ? 'searchFocused' : ''}`} onClick={() => { onSelect(theme.id); disclosure.toggle(themeKey); }}>
+            <button className={`themeBar ${darkThemeBar ? 'themeBarDark' : ''} ${selectedId === theme.id ? 'selectedItem' : ''} ${searchFocusedIds?.includes(theme.id) ? 'searchFocused' : ''}`} aria-expanded={themeOpen} onClick={() => { onSelect(theme.id); disclosure.toggle(themeKey); }}>
               <CollapseButton open={themeOpen} />
               <RenameText item={theme} onRename={onRename}>{itemLabel(theme)}</RenameText>
               <span className="headerActions">
@@ -1627,7 +1789,7 @@ function IndustryMap({ themes, lanes, customLanesByChain, hiddenLaneIdsByChain, 
                         <ChainSection
                           chain={chain}
                           disclosure={disclosure}
-                          lanes={lanes}
+                          lanes={lanesForChain(chain)}
                           customLanes={customLanesByChain[chain.id] || []}
                           hiddenLaneIds={hiddenLaneIdsByChain[chain.id] || []}
                           chainColorId={chainColors[chain.id] || ''}
@@ -1715,7 +1877,7 @@ function HotRankingRail({ ranking, selectedItem, onSelect, collapsed, onToggle, 
             const metadata = itemMetadata(company);
             const selected = sameSharedEntity(company, selectedItem);
             const innovationTag = dualInnovationTag(company);
-            const nameClass = companyNameClass(company);
+            const nameClass = isHoldingCompany(company) ? 'companyHoldingName' : '';
             return (
               <button
                 type="button"
@@ -1727,7 +1889,7 @@ function HotRankingRail({ ranking, selectedItem, onSelect, collapsed, onToggle, 
                 <PriorityDot item={company} />
                 <span className="hotRankText">
                   <span className="hotRankName">
-                    <b className={nameClass}>{itemLabel(company)}</b>
+                    <b className={nameClass} style={innovationTag ? { color: innovationNameColor(innovationTag) } : undefined}>{itemLabel(company)}</b>
                     {innovationTag ? <em>{innovationTag}</em> : null}
                   </span>
                   <small>{metadata.ticker || company.cycle_status || '未填代码'}</small>
@@ -1788,6 +1950,7 @@ function DetailRail({ selection, lanes, companyAppearances = [], onImportanceCha
   const [startupTime, setStartupTime] = useState('');
   const [infoSource, setInfoSource] = useState('');
   const noteTouchedRef = useRef(false);
+  const noteItemIdRef = useRef(null);
   const focusReasonTouchedRef = useRef(false);
   const startupTimeTouchedRef = useRef(false);
   const infoSourceTouchedRef = useRef(false);
@@ -1797,9 +1960,19 @@ function DetailRail({ selection, lanes, companyAppearances = [], onImportanceCha
   const savedInfoSource = metadata.info_source === undefined || metadata.info_source === null ? '' : String(metadata.info_source);
 
   useEffect(() => {
-    noteTouchedRef.current = false;
-    setNote(savedNote);
-  }, [item?.id, savedNote]);
+    const nextItemId = item?.id || '';
+    if (noteItemIdRef.current !== nextItemId) {
+      noteItemIdRef.current = nextItemId;
+      noteTouchedRef.current = false;
+      setNote(savedNote);
+      return;
+    }
+    if (noteTouchedRef.current) {
+      if (note === savedNote) noteTouchedRef.current = false;
+      return;
+    }
+    if (note !== savedNote) setNote(savedNote);
+  }, [item?.id, note, savedNote]);
 
   useEffect(() => {
     focusReasonTouchedRef.current = false;
@@ -2082,12 +2255,13 @@ function InlineStockSearch({ open, query, results, onQueryChange, onSelect, onOp
         <div className="stockSearchResults">
           {results.length ? (
             results.map((result) => {
-              const nameClass = isDualInnovationCompany(result.item) ? 'dualInnovationName' : '';
+              const nameClass = innovationNameClass(result.item);
+              const appearances = result.appearances || [];
               return (
                 <button type="button" key={result.item.entity_id || result.item.id} onMouseDown={(event) => event.preventDefault()} onClick={() => onSelect(result)}>
                   <b className={nameClass}>{itemLabel(result.item)}</b>
-                  <span>{result.ticker || result.kind || result.item.cycle_status} · {result.appearances.length} 处</span>
-                  <small>{result.appearances.slice(0, 3).map((appearance) => appearance.path).join('；')}</small>
+                  <span>{result.ticker || result.kind || result.item.cycle_status} · {appearances.length || 1} 处</span>
+                  {appearances.length ? <small>{appearances.slice(0, 3).map((appearance) => appearance.path).join('；')}</small> : null}
                 </button>
               );
             })
@@ -2121,6 +2295,19 @@ function HighlightText({ text, query }) {
       ? <mark className="searchHighlight" key={`${part}:${index}`}>{part}</mark>
       : part
   ));
+}
+
+function AutoGrowingTextarea({ value, ...props }) {
+  const textareaRef = useRef(null);
+
+  useLayoutEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    textarea.style.height = 'auto';
+    textarea.style.height = `${textarea.scrollHeight}px`;
+  }, [value]);
+
+  return <textarea {...props} ref={textareaRef} value={value} />;
 }
 
 function noteSearchFieldText(value) {
@@ -2232,11 +2419,13 @@ const ADD_CONFIG = {
 };
 
 function AddDialog({ request, lanes, saving, error, onClose, onSubmit }) {
+  const stockListRef = useRef(null);
   const [label, setLabel] = useState('');
   const [ticker, setTicker] = useState('');
   const [importance, setImportance] = useState('p3');
   const [stockQuery, setStockQuery] = useState('');
   const [stockOptions, setStockOptions] = useState([]);
+  const [stockActiveIndex, setStockActiveIndex] = useState(-1);
   const [selectedStock, setSelectedStock] = useState(null);
 
   useEffect(() => {
@@ -2245,6 +2434,7 @@ function AddDialog({ request, lanes, saving, error, onClose, onSubmit }) {
     setImportance('p3');
     setStockQuery('');
     setStockOptions([]);
+    setStockActiveIndex(-1);
     setSelectedStock(null);
   }, [request]);
 
@@ -2259,9 +2449,14 @@ function AddDialog({ request, lanes, saving, error, onClose, onSubmit }) {
         const result = await api(`/api/stocks/search?q=${encodeURIComponent(stockQuery.trim())}&limit=8`, {
           signal: controller.signal,
         });
-        setStockOptions(result.stocks || []);
+        const options = result.stocks || [];
+        setStockOptions(options);
+        setStockActiveIndex(options.length ? 0 : -1);
       } catch (err) {
-        if (err.name !== 'AbortError') setStockOptions([]);
+        if (err.name !== 'AbortError') {
+          setStockOptions([]);
+          setStockActiveIndex(-1);
+        }
       }
     }, 180);
     return () => {
@@ -2269,6 +2464,11 @@ function AddDialog({ request, lanes, saving, error, onClose, onSubmit }) {
       controller.abort();
     };
   }, [request?.kind, stockQuery]);
+
+  useEffect(() => {
+    if (stockActiveIndex < 0) return;
+    stockListRef.current?.querySelector(`[data-stock-index="${stockActiveIndex}"]`)?.scrollIntoView({ block: 'nearest' });
+  }, [stockActiveIndex]);
 
   if (!request) return null;
 
@@ -2281,6 +2481,11 @@ function AddDialog({ request, lanes, saving, error, onClose, onSubmit }) {
     setTicker(stock.ticker);
     setStockQuery('');
     setStockOptions([]);
+    setStockActiveIndex(-1);
+  };
+  const submitStock = (stock) => {
+    if (!stock || saving) return;
+    onSubmit({ label: stock.name, ticker: stock.ticker, importance, stock });
   };
 
   return (
@@ -2310,13 +2515,34 @@ function AddDialog({ request, lanes, saving, error, onClose, onSubmit }) {
               setSelectedStock(null);
               if (request.kind === 'company') setStockQuery(event.target.value);
             }}
+            onKeyDown={(event) => {
+              if (event.nativeEvent?.isComposing) return;
+              if (request.kind !== 'company' || !stockOptions.length) return;
+              if (event.key === 'ArrowDown') {
+                event.preventDefault();
+                setStockActiveIndex((current) => (current + 1 + stockOptions.length) % stockOptions.length);
+              } else if (event.key === 'ArrowUp') {
+                event.preventDefault();
+                setStockActiveIndex((current) => (current - 1 + stockOptions.length) % stockOptions.length);
+              } else if (event.key === 'Enter' && stockActiveIndex >= 0) {
+                event.preventDefault();
+                submitStock(stockOptions[stockActiveIndex]);
+              }
+            }}
             placeholder={request.kind === 'company' ? '输入名称 / 代码 / 首字母' : '输入名称'}
           />
         </label>
         {request.kind === 'company' && stockOptions.length ? (
-          <div className="stockSuggestList">
-            {stockOptions.map((stock) => (
-              <button type="button" key={stock.ticker} onClick={() => pickStock(stock)}>
+          <div className="stockSuggestList" ref={stockListRef}>
+            {stockOptions.map((stock, index) => (
+              <button
+                type="button"
+                key={stock.ticker}
+                data-stock-index={index}
+                className={index === stockActiveIndex ? 'stockSuggestItemActive' : ''}
+                onMouseEnter={() => setStockActiveIndex(index)}
+                onClick={() => pickStock(stock)}
+              >
                 <b>{stock.name}</b>
                 <span>{stock.ticker}</span>
                 <small>{stock.board || stock.exchange}{stock.industry ? ` · ${stock.industry}` : ''}</small>
@@ -2485,31 +2711,126 @@ function moveDirectCompanyGroupNode(current, group, targetStage, targetLane) {
   };
 }
 
-const APP_NAV_ITEMS = [
-  { id: 'industry', label: '产业链', short: '链' },
-  { id: 'timeline', label: '时间轴', short: '时' },
-  { id: 'notes', label: '笔记', short: '记' },
-  { id: 'frontier', label: '前沿信息', short: '前' },
-];
-
-const APP_VIEW_META = {
-  industry: { kicker: 'Industry Chain Map', title: 'AI 投研产业链层级图' },
-  timeline: { kicker: 'Research Timeline', title: 'AI 投研时间轴' },
-  notes: { kicker: 'Research Notes', title: '笔记' },
-  frontier: { kicker: 'Frontier Intelligence', title: '前沿信息' },
-};
 const NOTES_STORAGE_KEY = 'ai-research-notes-v1';
 const NOTES_TIMELINE_STATE_STORAGE_KEY = 'ai-research-notes-timeline-state-v1';
 const NOTES_RANK_COLLAPSED_STORAGE_KEY = 'ai-research-notes-rank-collapsed-v1';
+const NOTES_RANK_WIDTH_STORAGE_KEY = 'ai-research-notes-rank-width-v1';
 const NOTES_TIMELINE_ROW_ORDER_STORAGE_KEY = 'ai-research-notes-timeline-row-order-v1';
 const NOTES_TIMELINE_NOTE_ORDER_STORAGE_KEY = 'ai-research-notes-timeline-note-order-v1';
+const NOTES_TIMELINE_CUSTOM_CATEGORIES_STORAGE_KEY = 'ai-research-notes-timeline-custom-categories-v1';
+const NOTES_TIMELINE_CATEGORY_ASSIGNMENTS_STORAGE_KEY = 'ai-research-notes-timeline-category-assignments-v1';
+const NOTES_TIMELINE_COLLAPSED_ROWS_STORAGE_KEY = 'ai-research-notes-timeline-collapsed-rows-v1';
+const NOTES_TIMELINE_CATEGORY_LABELS_STORAGE_KEY = 'ai-research-notes-timeline-category-labels-v1';
+const NOTES_TIMELINE_CATEGORY_COLORS_STORAGE_KEY = 'ai-research-notes-timeline-category-colors-v1';
+const NOTES_TIMELINE_CATEGORY_CURVES_STORAGE_KEY = 'ai-research-notes-timeline-category-curves-v1';
+const NOTES_TIMELINE_CATEGORY_LINE_STYLES_STORAGE_KEY = 'ai-research-notes-timeline-category-line-styles-v1';
+const NOTES_TIMELINE_CATEGORY_CURVE_VISIBILITY_STORAGE_KEY = 'ai-research-notes-timeline-category-curve-visibility-v1';
+const NOTES_RISK_LEVELS_STORAGE_KEY = 'ai-research-notes-risk-levels-v1';
+const NOTES_RISK_RANGES_STORAGE_KEY = 'ai-research-notes-risk-ranges-v1';
+const NOTES_MARKET_KLINE_STORAGE_KEY = 'ai-research-notes-market-kline-v1';
+const SHARED_UI_PREFERENCE_KEYS = [
+  LANE_PREFS_KEY,
+  NOTES_MARKET_KLINE_STORAGE_KEY,
+];
+
+const NOTE_CATEGORY_COLOR_PALETTE = ['#6e91ba', '#8e7cc3', '#4fa886', '#c58b45', '#c7678f', '#4d9dac', '#aa774f', '#7a8ea8'];
+const CURVE_LINE_STYLES = [
+  { id: 'solid', label: '实线', dashArray: '' },
+  { id: 'long-dash', label: '长虚线', dashArray: '12 7' },
+  { id: 'short-dash', label: '短虚线', dashArray: '6 4' },
+  { id: 'dotted', label: '点线', dashArray: '1 5' },
+  { id: 'dash-dot', label: '点划线', dashArray: '11 5 2 5' },
+];
+
+function normalizedCurveLineStyle(value) {
+  return CURVE_LINE_STYLES.some((style) => style.id === value) ? value : 'solid';
+}
+
+function curveLineDashArray(value) {
+  return CURVE_LINE_STYLES.find((style) => style.id === normalizedCurveLineStyle(value))?.dashArray || '';
+}
+
+function defaultNoteCategoryColor(categoryId) {
+  const value = String(categoryId || 'other');
+  const hash = Array.from(value).reduce((total, char) => ((total * 31) + char.charCodeAt(0)) >>> 0, 0);
+  return NOTE_CATEGORY_COLOR_PALETTE[hash % NOTE_CATEGORY_COLOR_PALETTE.length];
+}
+
+function normalizedNoteCategoryColor(categoryId, colors, categoryLabel = '') {
+  const color = String(colors?.[categoryId] || '');
+  if (/^#[0-9a-f]{6}$/i.test(color)) return color;
+  if (isRiskNoteCategory(categoryLabel)) return '#f17bc1';
+  if (isCycleNoteCategory(categoryLabel)) return '#eecb53';
+  if (isEventNoteCategory(categoryLabel)) return '#ff5d68';
+  return defaultNoteCategoryColor(categoryId);
+}
+
+function noteCategoryCurveSetting(note, categoryId) {
+  const saved = note?.metadata?.timeline_category_curves?.[categoryId] || {};
+  const fallback = noteDateKey(note);
+  const startDate = /^\d{4}-\d{2}-\d{2}$/.test(saved.start_date || '') ? saved.start_date : fallback;
+  const savedEndDate = /^\d{4}-\d{2}-\d{2}$/.test(saved.end_date || '') ? saved.end_date : startDate;
+  return {
+    start_date: startDate,
+    end_date: savedEndDate >= startDate ? savedEndDate : startDate,
+    importance: Math.max(0, Math.min(3, Number(saved.importance) || 0)),
+  };
+}
+
+function noteCustomCurve(note, fallbackColor = '#8fa8e8') {
+  const saved = note?.metadata?.custom_curve || {};
+  const color = /^#[0-9a-f]{6}$/i.test(saved.color || '') ? saved.color : fallbackColor;
+  const points = (Array.isArray(saved.points) ? saved.points : [])
+    .map((point, index) => ({
+      id: String(point?.id || `point-${index}`),
+      date: String(point?.date || '').slice(0, 10),
+      value: Math.max(-6, Math.min(6, Number(point?.value) || 0)),
+    }))
+    .filter((point) => /^\d{4}-\d{2}-\d{2}$/.test(point.date))
+    .sort((left, right) => left.date.localeCompare(right.date) || left.id.localeCompare(right.id));
+  return { enabled: saved.enabled === true, color, lineStyle: normalizedCurveLineStyle(saved.lineStyle), points };
+}
+
+function persistSharedUiPreference(key, value) {
+  window.localStorage.setItem(key, value);
+  void apiPost('/api/ui-preferences', { preferences: { [key]: value } }).catch(() => {});
+}
+
+async function synchronizeSharedUiPreferences() {
+  const localPreferences = Object.fromEntries(
+    SHARED_UI_PREFERENCE_KEYS
+      .map((key) => [key, window.localStorage.getItem(key)])
+      .filter(([, value]) => value !== null),
+  );
+  const result = await api('/api/ui-preferences', { cache: 'no-store' });
+  const remotePreferences = result?.preferences && typeof result.preferences === 'object'
+    ? result.preferences
+    : {};
+  for (const key of SHARED_UI_PREFERENCE_KEYS) {
+    if (typeof remotePreferences[key] === 'string') {
+      window.localStorage.setItem(key, remotePreferences[key]);
+    }
+  }
+  const missingRemotePreferences = Object.fromEntries(
+    Object.entries(localPreferences).filter(([key]) => typeof remotePreferences[key] !== 'string'),
+  );
+  if (Object.keys(missingRemotePreferences).length) {
+    await apiPost('/api/ui-preferences', { preferences: missingRemotePreferences });
+  }
+}
+const NOTES_MARKET_INDEX_OPTIONS = [
+  { secid: '1.000001', name: '上证指数', kind: 'index' },
+  { secid: '0.399001', name: '深证成指', kind: 'index' },
+  { secid: '0.399006', name: '创业板指', kind: 'index' },
+  { secid: '1.000688', name: '科创50', kind: 'index' },
+  { secid: '1.000300', name: '沪深300', kind: 'index' },
+];
 const NOTES_TIMELINE_DEFAULT_ROW_ORDER = ['wechat', 'manual', 'other'];
 const FRONTIER_STORAGE_KEY = 'ai-research-frontier-v1';
 const FRONTIER_PANEL_WIDTH_STORAGE_KEY = 'ai-research-frontier-panel-width-v1';
 const FRONTIER_CARD_COLLAPSED_STORAGE_KEY = 'ai-research-frontier-card-collapsed-v1';
+const FRONTIER_TAB_LABELS_STORAGE_KEY = 'ai-research-frontier-tab-labels-v1';
 const INVESTMENT_NEWS_SOURCE = 'investment_news';
-const INVESTMENT_NEWS_LEGACY_SOURCE = 'vibe_research';
-const INVESTMENT_NEWS_SOURCES = [INVESTMENT_NEWS_SOURCE, INVESTMENT_NEWS_LEGACY_SOURCE];
 const INVESTMENT_NEWS_ORDER = ['ai', 'semi', 'macro'];
 
 function clampFrontierPanelWidth(value) {
@@ -2651,17 +2972,52 @@ function diffDays(start, end) {
   return Math.round((endTime - startTime) / 86400000);
 }
 
+const CHINA_PUBLIC_HOLIDAY_RANGES = [
+  { start: '2025-01-01', end: '2025-01-01', name: '元旦' },
+  { start: '2025-01-28', end: '2025-02-04', name: '春节' },
+  { start: '2025-04-04', end: '2025-04-06', name: '清明节' },
+  { start: '2025-05-01', end: '2025-05-05', name: '劳动节' },
+  { start: '2025-05-31', end: '2025-06-02', name: '端午节' },
+  { start: '2025-10-01', end: '2025-10-08', name: '国庆中秋' },
+  { start: '2026-01-01', end: '2026-01-03', name: '元旦' },
+  { start: '2026-02-15', end: '2026-02-23', name: '春节' },
+  { start: '2026-04-04', end: '2026-04-06', name: '清明节' },
+  { start: '2026-05-01', end: '2026-05-05', name: '劳动节' },
+  { start: '2026-06-19', end: '2026-06-21', name: '端午节' },
+  { start: '2026-09-25', end: '2026-09-27', name: '中秋节' },
+  { start: '2026-10-01', end: '2026-10-07', name: '国庆节' },
+];
+
+const CHINA_ADJUSTED_WORKDAYS = new Set([
+  '2025-01-26', '2025-02-08', '2025-04-27', '2025-09-28', '2025-10-11',
+  '2026-01-04', '2026-02-14', '2026-02-28', '2026-05-09', '2026-09-20', '2026-10-10',
+]);
+
+function chinaTimelineCalendarInfo(key, date) {
+  const holiday = CHINA_PUBLIC_HOLIDAY_RANGES.find((range) => key >= range.start && key <= range.end) || null;
+  const adjustedWorkday = CHINA_ADJUSTED_WORKDAYS.has(key);
+  const naturalWeekend = date.getDay() === 0 || date.getDay() === 6;
+  return {
+    holidayName: holiday?.name || '',
+    isHoliday: Boolean(holiday),
+    isWeekend: naturalWeekend && !adjustedWorkday && !holiday,
+    isAdjustedWorkday: adjustedWorkday,
+  };
+}
+
 function buildTimelineDays(start, end) {
   const length = Math.max(1, Math.min(TIMELINE_MAX_DAYS, diffDays(start, end) + 1));
   return Array.from({ length }, (_, index) => {
     const key = addDays(start, index);
     const [year, monthValue, dayValue] = key.split('-').map(Number);
     const date = new Date(year, monthValue - 1, dayValue);
+    const calendarInfo = chinaTimelineCalendarInfo(key, date);
     return {
       key,
       day: String(date.getDate()).padStart(2, '0'),
       month: String(date.getMonth() + 1).padStart(2, '0'),
       weekday: ['日', '一', '二', '三', '四', '五', '六'][date.getDay()],
+      ...calendarInfo,
     };
   });
 }
@@ -2710,6 +3066,9 @@ const TIMELINE_STORAGE_KEY = 'ai-research-timeline-categories';
 const TIMELINE_ZOOM_STORAGE_KEY = 'ai-research-timeline-day-width-v2';
 const TIMELINE_RANGE_STORAGE_KEY = 'ai-research-timeline-range';
 const TIMELINE_INDUSTRY_DATE_STORAGE_KEY = 'ai-research-timeline-industry-dates';
+const TIMELINE_IMPORTANCE_STORAGE_KEY = 'ai-research-timeline-importance-v1';
+const TIMELINE_COMPANY_START_STORAGE_KEY = 'ai-research-timeline-company-start-v1';
+const TIMELINE_COMPANY_END_STORAGE_KEY = 'ai-research-timeline-company-end-v1';
 const TIMELINE_DISCLOSURE_STORAGE_KEY = 'ai-research-timeline-disclosure-v1';
 const TIMELINE_SCROLL_STORAGE_KEY = 'ai-research-timeline-scroll-v1';
 const TIMELINE_ZOOM_MIN = 1;
@@ -2742,6 +3101,39 @@ function readTimelineIndustryDates() {
   try {
     const saved = JSON.parse(window.localStorage.getItem(TIMELINE_INDUSTRY_DATE_STORAGE_KEY) || '{}');
     return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+  } catch {
+    return {};
+  }
+}
+
+function readTimelineImportance() {
+  if (typeof window === 'undefined') return {};
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(TIMELINE_IMPORTANCE_STORAGE_KEY) || '{}');
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {};
+    return Object.fromEntries(Object.entries(saved).filter(([, level]) => /^p[0-4]$/.test(level)));
+  } catch {
+    return {};
+  }
+}
+
+function readTimelineCompanyStarts() {
+  if (typeof window === 'undefined') return {};
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(TIMELINE_COMPANY_START_STORAGE_KEY) || '{}');
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {};
+    return Object.fromEntries(Object.entries(saved).filter(([, date]) => /^\d{4}-\d{2}-\d{2}$/.test(date)));
+  } catch {
+    return {};
+  }
+}
+
+function readTimelineCompanyEnds() {
+  if (typeof window === 'undefined') return {};
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(TIMELINE_COMPANY_END_STORAGE_KEY) || '{}');
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {};
+    return Object.fromEntries(Object.entries(saved).filter(([, date]) => /^\d{4}-\d{2}-\d{2}$/.test(date)));
   } catch {
     return {};
   }
@@ -2836,7 +3228,7 @@ function hasManualTimelineDateOverride(overrides, id) {
   return Boolean(overrides?.[id]?.manual);
 }
 
-function buildIndustryTimelineCategories(themes, lanes, rangeStart, rangeEnd, dateOverrides) {
+function buildIndustryTimelineCategories(themes, lanes, rangeStart, rangeEnd, dateOverrides, importanceOverrides, companyStartOverrides, companyEndOverrides) {
   const rows = [];
   const pushRow = ({ rawId, parentRawId = '', depth, label, muted, events = [], fallbackStart = rangeStart, fallbackEnd = rangeEnd }) => {
     const id = `industry-row:${rawId}`;
@@ -2853,7 +3245,14 @@ function buildIndustryTimelineCategories(themes, lanes, rangeStart, rangeEnd, da
       end: rowRange.end,
       events: events.map((event) => {
         const eventRange = timelineDateRange(event.id, dateOverrides, rowRange.start, rowRange.end);
-        return { ...event, source: 'industry', start: eventRange.start, end: eventRange.end };
+        const sharedStart = normalizeTimelineDate(companyStartOverrides[event.companyStartKey], rangeStart.slice(0, 4));
+        const sharedEnd = normalizeTimelineDate(companyEndOverrides[event.companyStartKey], rangeStart.slice(0, 4));
+        const start = sharedStart
+          ? (sharedStart < rowRange.start ? rowRange.start : sharedStart > rowRange.end ? rowRange.end : sharedStart)
+          : eventRange.start;
+        const resolvedEnd = sharedEnd || eventRange.end;
+        const end = resolvedEnd < start ? start : resolvedEnd > rowRange.end ? rowRange.end : resolvedEnd;
+        return { ...event, source: 'industry', start, end };
       }),
     };
     rows.push(row);
@@ -2910,12 +3309,19 @@ function buildIndustryTimelineCategories(themes, lanes, rangeStart, rangeEnd, da
               fallbackStart: laneRow.start,
               fallbackEnd: laneRow.end,
               events: (segment.companies || []).map((company) => {
-                const metadata = itemMetadata(company);
-                const ticker = metadata.ticker || metadata.stock_code || '';
+                const eventId = `industry-event:${segment.id}:${company.id}`;
+                const importanceKey = company.entity_id || company.id;
+                const companyStartKey = String(itemLabel(company)).trim();
+                const importanceExplicit = Object.prototype.hasOwnProperty.call(importanceOverrides, importanceKey);
+                const importance = importanceOverrides[importanceKey] || 'p5';
                 return {
-                  id: `industry-event:${segment.id}:${company.id}`,
+                  id: eventId,
                   title: itemLabel(company),
-                  meta: ticker || importanceLabel(importanceLevel(company)),
+                  meta: importanceLabel(importance),
+                  importance,
+                  importanceKey,
+                  companyStartKey,
+                  importanceExplicit,
                 };
               }),
             });
@@ -2924,6 +3330,19 @@ function buildIndustryTimelineCategories(themes, lanes, rangeStart, rangeEnd, da
       });
     });
   });
+  const summarizedEventsByParent = new Map();
+  [...rows].reverse().forEach((row) => {
+    row.summaryEvents = Array.from(new Map([
+      ...row.events.filter((event) => event.importanceExplicit),
+      ...(summarizedEventsByParent.get(row.id) || []),
+    ].map((event) => [event.importanceKey || event.title || event.id, event])).values());
+    if (row.parentId && row.summaryEvents.length) {
+      summarizedEventsByParent.set(row.parentId, [
+        ...(summarizedEventsByParent.get(row.parentId) || []),
+        ...row.summaryEvents,
+      ]);
+    }
+  });
   return rows;
 }
 
@@ -2931,12 +3350,14 @@ function AppNavRail({ activeId, onSelect }) {
   return (
     <nav className="appNavRail" aria-label="主导航">
       <div className="appNavItems">
+        <a className="appNavHome" href="#/" title="返回官网首页" aria-label="返回官网首页">CM</a>
         {APP_NAV_ITEMS.map((item) => (
           <button
             type="button"
             key={item.id}
             className={`appNavItem ${activeId === item.id ? 'appNavItemActive' : ''}`}
             title={item.label}
+            aria-current={activeId === item.id ? 'page' : undefined}
             onClick={() => onSelect(item.id)}
           >
             <span>{item.short}</span>
@@ -2948,12 +3369,15 @@ function AppNavRail({ activeId, onSelect }) {
   );
 }
 
-function TimelinePage({ themes = [], lanes = [], expansionTarget = null, onExpansionStateChange }) {
+function TimelinePage({ themes = [], lanes = [], expansionTarget = null, searchTarget = null, onExpansionStateChange }) {
   const [closedCategories, setClosedCategories] = useState(readTimelineDisclosure);
   const [rangeStart, setRangeStart] = useState(() => readTimelineRange().start);
   const [rangeEnd, setRangeEnd] = useState(() => readTimelineRange().end);
   const [manualCategories, setManualCategories] = useState(readTimelineCategories);
   const [industryDateOverrides, setIndustryDateOverrides] = useState(readTimelineIndustryDates);
+  const [timelineImportanceOverrides, setTimelineImportanceOverrides] = useState(readTimelineImportance);
+  const [timelineCompanyStarts, setTimelineCompanyStarts] = useState(readTimelineCompanyStarts);
+  const [timelineCompanyEnds, setTimelineCompanyEnds] = useState(readTimelineCompanyEnds);
   const [dayWidth, setDayWidth] = useState(readTimelineZoom);
   const [dragState, setDragState] = useState(null);
   const [scrollThumb, setScrollThumb] = useState({ left: 0, width: 100 });
@@ -2965,6 +3389,9 @@ function TimelinePage({ themes = [], lanes = [], expansionTarget = null, onExpan
   const scrollControlRef = useRef(null);
   const zoomAnchorRef = useRef(null);
   const savedTimelineScrollRef = useRef(readTimelineScroll());
+  const hasSavedTimelineZoomRef = useRef(
+    typeof window !== 'undefined' && window.localStorage.getItem(TIMELINE_ZOOM_STORAGE_KEY) !== null,
+  );
   const scrollRestoreDoneRef = useRef(false);
   const [timelineViewportWidth, setTimelineViewportWidth] = useState(0);
   const days = useMemo(() => buildTimelineDays(rangeStart, rangeEnd), [rangeStart, rangeEnd]);
@@ -2978,11 +3405,24 @@ function TimelinePage({ themes = [], lanes = [], expansionTarget = null, onExpan
   const timelineTrackWidth = dayCount * timelineDayWidth;
   const timelineGridTemplate = useMemo(() => `repeat(${dayCount}, ${timelineDayWidth}px)`, [dayCount, timelineDayWidth]);
   const timelineLayoutTemplate = useMemo(() => `${TIMELINE_SIDEBAR_WIDTH}px ${timelineTrackWidth}px`, [timelineTrackWidth]);
-  const timelineDateMode = timelineDayWidth < 26 ? 'tiny' : timelineDayWidth < 54 ? 'month' : 'full';
+  const timelineDateMode = timelineDayWidth < 10 ? 'tiny' : timelineDayWidth < 42 ? 'month' : 'full';
+  const timelineCompactDateStep = timelineDayWidth >= 30 ? 1
+    : timelineDayWidth >= 18 ? 3
+      : timelineDayWidth >= 10 ? 7
+        : 14;
   const initialTimelineFitDoneRef = useRef(false);
   const industryCategories = useMemo(() => (
-    buildIndustryTimelineCategories(themes, lanes, rangeStart, rangeEnd, industryDateOverrides)
-  ), [themes, lanes, rangeStart, rangeEnd, industryDateOverrides]);
+    buildIndustryTimelineCategories(
+      themes,
+      lanes,
+      rangeStart,
+      rangeEnd,
+      industryDateOverrides,
+      timelineImportanceOverrides,
+      timelineCompanyStarts,
+      timelineCompanyEnds,
+    )
+  ), [themes, lanes, rangeStart, rangeEnd, industryDateOverrides, timelineImportanceOverrides, timelineCompanyStarts, timelineCompanyEnds]);
   const categories = useMemo(() => ([
     ...industryCategories,
     ...manualCategories.map((category) => ({ ...category, source: category.source || 'manual', depth: category.depth || 0, parentId: category.parentId || '' })),
@@ -3028,6 +3468,7 @@ function TimelinePage({ themes = [], lanes = [], expansionTarget = null, onExpan
           end: item.end,
           bounds: { start: parent.start || rangeStart, end: parent.end || rangeEnd },
           countLabel: '内容',
+          importance: item.importance || '',
         };
       }
     }
@@ -3075,6 +3516,18 @@ function TimelinePage({ themes = [], lanes = [], expansionTarget = null, onExpan
   const selectTimelineEvent = (categoryId, eventId) => {
     setSelectedTimelineItem({ kind: 'event', categoryId, eventId });
   };
+  const changeTimelineImportance = (importanceKey, importance) => {
+    if (!importanceKey || !/^p[0-5]$/.test(importance)) return;
+    setTimelineImportanceOverrides((current) => {
+      if (importance === 'p5') {
+        if (!Object.prototype.hasOwnProperty.call(current, importanceKey)) return current;
+        const next = { ...current };
+        delete next[importanceKey];
+        return next;
+      }
+      return { ...current, [importanceKey]: importance };
+    });
+  };
   useEffect(() => {
     if (!categories.length) return;
     setSelectedTimelineItem((current) => {
@@ -3097,6 +3550,47 @@ function TimelinePage({ themes = [], lanes = [], expansionTarget = null, onExpan
   useEffect(() => {
     window.localStorage.setItem(TIMELINE_INDUSTRY_DATE_STORAGE_KEY, JSON.stringify(industryDateOverrides));
   }, [industryDateOverrides]);
+  useEffect(() => {
+    window.localStorage.setItem(TIMELINE_IMPORTANCE_STORAGE_KEY, JSON.stringify(timelineImportanceOverrides));
+  }, [timelineImportanceOverrides]);
+  useEffect(() => {
+    window.localStorage.setItem(TIMELINE_COMPANY_START_STORAGE_KEY, JSON.stringify(timelineCompanyStarts));
+  }, [timelineCompanyStarts]);
+  useEffect(() => {
+    window.localStorage.setItem(TIMELINE_COMPANY_END_STORAGE_KEY, JSON.stringify(timelineCompanyEnds));
+  }, [timelineCompanyEnds]);
+  useEffect(() => {
+    setTimelineCompanyStarts((current) => {
+      const next = { ...current };
+      let changed = false;
+      categories.forEach((category) => {
+        category.events.forEach((event) => {
+          if (!event.companyStartKey || next[event.companyStartKey]) return;
+          const savedRange = industryDateOverrides[event.id];
+          if (!savedRange?.manual || !savedRange.start) return;
+          next[event.companyStartKey] = savedRange.start;
+          changed = true;
+        });
+      });
+      return changed ? next : current;
+    });
+  }, [categories, industryDateOverrides]);
+  useEffect(() => {
+    setTimelineCompanyEnds((current) => {
+      const next = { ...current };
+      let changed = false;
+      categories.forEach((category) => {
+        category.events.forEach((event) => {
+          if (!event.companyStartKey || next[event.companyStartKey]) return;
+          const savedRange = industryDateOverrides[event.id];
+          if (!savedRange?.manual || !savedRange.end) return;
+          next[event.companyStartKey] = savedRange.end;
+          changed = true;
+        });
+      });
+      return changed ? next : current;
+    });
+  }, [categories, industryDateOverrides]);
   useEffect(() => {
     const categoryIds = new Set(categories.map((category) => category.id));
     setClosedCategories((current) => {
@@ -3121,6 +3615,49 @@ function TimelinePage({ themes = [], lanes = [], expansionTarget = null, onExpan
       };
     });
   }, [expansionTarget, expandableCategoryIds]);
+  useEffect(() => {
+    const result = searchTarget?.result;
+    if (!result?.item || !categories.length) return;
+
+    const nodeIds = new Set([result.item.id, ...(result.nodeIds || [])].filter(Boolean));
+    let targetCategory = categories.find((category) => nodeIds.has(category.id.replace(/^industry-row:/, '')));
+    let targetEvent = null;
+    if (result.item.type === 'company' || result.kind === '公司') {
+      for (const category of categories) {
+        const event = category.events.find((item) => (
+          [...nodeIds].some((nodeId) => item.id.endsWith(`:${nodeId}`))
+        ));
+        if (event) {
+          targetCategory = category;
+          targetEvent = event;
+          break;
+        }
+      }
+    }
+    if (!targetCategory) return;
+
+    const ancestorIds = [];
+    let parentId = targetCategory.parentId;
+    while (parentId) {
+      ancestorIds.push(parentId);
+      parentId = categoryById.get(parentId)?.parentId || '';
+    }
+    setClosedCategories((current) => {
+      const next = { ...current };
+      [...ancestorIds, targetCategory.id].forEach((id) => delete next[id]);
+      return next;
+    });
+    setSelectedTimelineItem(targetEvent
+      ? { kind: 'event', categoryId: targetCategory.id, eventId: targetEvent.id }
+      : { kind: 'category', categoryId: targetCategory.id, eventId: '' });
+
+    window.setTimeout(() => {
+      const targetId = targetEvent?.id || targetCategory.id;
+      const target = Array.from(document.querySelectorAll('[data-timeline-item-id]'))
+        .find((element) => element.dataset.timelineItemId === targetId);
+      target?.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
+    }, 120);
+  }, [searchTarget, categories, categoryById]);
   useEffect(() => {
     onExpansionStateChange?.(
       expandableCategoryIds.length === 0 || expandableCategoryIds.every((id) => !closedCategories[id]),
@@ -3163,6 +3700,10 @@ function TimelinePage({ themes = [], lanes = [], expansionTarget = null, onExpan
   useLayoutEffect(() => {
     if (!timelineViewportWidth || initialTimelineFitDoneRef.current) return;
     initialTimelineFitDoneRef.current = true;
+    if (hasSavedTimelineZoomRef.current) {
+      updateScrollThumb();
+      return;
+    }
     const fitWidth = getFitDayWidthForRange(rangeStart, rangeEnd);
     if (dayWidth > fitWidth) {
       zoomAnchorRef.current = null;
@@ -3519,7 +4060,24 @@ function TimelinePage({ themes = [], lanes = [], expansionTarget = null, onExpan
         start: currentCategory.start || rangeStart,
         end: currentCategory.end || rangeEnd,
       });
-      saveIndustryTimelineRange(eventId, nextEvent.start, nextEvent.end);
+      const startChanged = nextEvent.start !== currentEvent.start;
+      const endChanged = nextEvent.end !== currentEvent.end;
+      if (startChanged && currentEvent.companyStartKey) {
+        setTimelineCompanyStarts((current) => ({
+          ...current,
+          [currentEvent.companyStartKey]: nextEvent.start,
+        }));
+      }
+      if (endChanged && currentEvent.companyStartKey) {
+        setTimelineCompanyEnds((current) => ({
+          ...current,
+          [currentEvent.companyStartKey]: nextEvent.end,
+        }));
+      }
+      setIndustryDateOverrides((current) => ({
+        ...current,
+        [eventId]: { start: nextEvent.start, end: nextEvent.end, manual: true },
+      }));
       return;
     }
     setManualCategories((current) => current.map((category) => (
@@ -3965,9 +4523,15 @@ function TimelinePage({ themes = [], lanes = [], expansionTarget = null, onExpan
           >
             {days.map((day, index) => {
               const isFirstMonthDay = index === 0 || days[index - 1]?.month !== day.month;
-              const compactLabel = isFirstMonthDay ? (timelineDateMode === 'month' ? `${Number(day.month)}月` : day.month) : '';
+              const dayNumber = Number(day.day);
+              const showCompactDate = isFirstMonthDay || (dayNumber - 1) % timelineCompactDateStep === 0;
+              const compactLabel = showCompactDate ? `${Number(day.month)}.${dayNumber}` : '';
               return (
-              <div className="timelineDay" key={day.key} title={`${day.month}.${day.day} 周${day.weekday}`}>
+              <div
+                className={`timelineDay ${day.isHoliday ? 'timelineDayHoliday' : day.isWeekend ? 'timelineDayWeekend' : day.isAdjustedWorkday ? 'timelineDayAdjustedWorkday' : ''}`}
+                key={day.key}
+                title={`${day.month}.${day.day} 周${day.weekday}${day.holidayName ? ` · ${day.holidayName}` : day.isAdjustedWorkday ? ' · 调休上班' : day.isWeekend ? ' · 周末' : ''}`}
+              >
                 <b>
                   {timelineDateMode === 'full'
                     ? `${day.month}.${day.day}`
@@ -3994,6 +4558,7 @@ function TimelinePage({ themes = [], lanes = [], expansionTarget = null, onExpan
               <section
                 className={`timelineCategory timelineCategoryDepth${Math.min(4, category.depth || 0)} ${isGroupRow ? 'timelineCategoryGroup' : 'timelineCategoryLeaf'} ${category.source === 'industry' ? 'timelineCategorySynced' : 'timelineCategoryManual'} ${closed ? 'timelineCategoryClosed' : ''} ${isCategorySelected ? 'timelineCategorySelected' : ''}`}
                 key={category.id}
+                data-timeline-item-id={category.id}
                 style={{ gridTemplateColumns: timelineLayoutTemplate }}
               >
                 <div
@@ -4082,7 +4647,35 @@ function TimelinePage({ themes = [], lanes = [], expansionTarget = null, onExpan
                     ) : null}
                   </span>
                 </div>
-                {closed ? null : (
+                {closed ? (
+                  <div
+                    className="timelineTrack timelineCollapsedTrack"
+                    data-category-id={category.id}
+                    style={{
+                      gridTemplateColumns: timelineGridTemplate,
+                      width: `${timelineTrackWidth}px`,
+                    }}
+                  >
+                    {days.map((day) => <div className={`timelineCell ${day.isHoliday ? 'timelineCellHoliday' : day.isWeekend ? 'timelineCellWeekend' : ''}`} key={`${category.id}:collapsed:${day.key}`} />)}
+                    {(category.summaryEvents || []).map((item) => {
+                      const rawStartIndex = diffDays(rangeStart, item.start);
+                      const rawEndIndex = diffDays(rangeStart, item.end);
+                      if (rawEndIndex < 0 || rawStartIndex >= dayCount) return null;
+                      const startIndex = Math.max(0, rawStartIndex);
+                      const endIndex = Math.min(dayCount - 1, rawEndIndex);
+                      return (
+                        <div
+                          className={`timelineCollapsedGradient timelineImportance-${item.importance || 'p5'}`}
+                          key={`${category.id}:summary:${item.id}`}
+                          style={{
+                            left: `${startIndex * timelineDayWidth}px`,
+                            width: `${(endIndex - startIndex + 1) * timelineDayWidth}px`,
+                          }}
+                        />
+                      );
+                    })}
+                  </div>
+                ) : (
                   <div
                     className="timelineTrack"
                     data-category-id={category.id}
@@ -4092,7 +4685,7 @@ function TimelinePage({ themes = [], lanes = [], expansionTarget = null, onExpan
                       minHeight: `${rowHeight}px`,
                     }}
                   >
-                    {days.map((day) => <div className="timelineCell" key={`${category.id}:${day.key}`} />)}
+                    {days.map((day) => <div className={`timelineCell ${day.isHoliday ? 'timelineCellHoliday' : day.isWeekend ? 'timelineCellWeekend' : ''}`} key={`${category.id}:${day.key}`} />)}
                     {(() => {
                       const rawStartIndex = diffDays(rangeStart, categoryStart);
                       const rawEndIndex = diffDays(rangeStart, categoryEnd);
@@ -4150,8 +4743,9 @@ function TimelinePage({ themes = [], lanes = [], expansionTarget = null, onExpan
                         && selectedTimelineItem.eventId === item.id;
                       return (
                         <article
-                          className={`timelineEvent ${eventTouchesRightEdge ? 'timelineEventTouchesRight' : ''} ${item.source === 'industry' ? 'timelineEventSynced' : 'timelineEventManual'} ${densityClass} ${dragState?.eventId === item.id ? 'timelineEventDragging' : ''} ${isEventSelected ? 'timelineEventSelected' : ''}`}
+                          className={`timelineEvent ${eventTouchesRightEdge ? 'timelineEventTouchesRight' : ''} ${item.source === 'industry' ? 'timelineEventSynced' : 'timelineEventManual'} ${item.importanceExplicit ? `timelineImportance-${item.importance}` : ''} ${densityClass} ${dragState?.eventId === item.id ? 'timelineEventDragging' : ''} ${isEventSelected ? 'timelineEventSelected' : ''}`}
                           key={item.id}
+                          data-timeline-item-id={item.id}
                           style={{
                             left: `${startIndex * timelineDayWidth}px`,
                             width: `${spanDays * timelineDayWidth}px`,
@@ -4160,13 +4754,21 @@ function TimelinePage({ themes = [], lanes = [], expansionTarget = null, onExpan
                           onPointerDown={(event) => startDrag(event, category, item, 'move')}
                         >
                           <button className="timelineResize timelineResizeLeft" type="button" aria-label="调整开始时间" onPointerDown={(event) => startDrag(event, category, item, 'resize-start')} />
-                          <InlineEditableText
-                            className="timelineEditableText"
-                            value={item.meta}
-                            onCommit={(value) => renameTimelineEventValue(category, item, 'meta', value)}
-                          >
-                            {item.meta}
-                          </InlineEditableText>
+                          {item.source === 'industry' ? (
+                            <TimelineImportanceControl
+                              importance={item.importance || 'p5'}
+                              label={`${item.title} 时间轴分级`}
+                              onChange={(importance) => changeTimelineImportance(item.importanceKey, importance)}
+                            />
+                          ) : (
+                            <InlineEditableText
+                              className="timelineEditableText"
+                              value={item.meta}
+                              onCommit={(value) => renameTimelineEventValue(category, item, 'meta', value)}
+                            >
+                              {item.meta}
+                            </InlineEditableText>
+                          )}
                           <InlineEditableText
                             as="b"
                             className="timelineEditableText"
@@ -4250,6 +4852,22 @@ function TimelinePage({ themes = [], lanes = [], expansionTarget = null, onExpan
                 <dt>数量</dt>
                 <dd>{selectedTimelineDetails.countLabel}</dd>
               </div>
+              {selectedTimelineDetails.importance ? (
+                <div>
+                  <dt>分级</dt>
+                  <dd className={`timelineInfoImportance timelineImportance-${selectedTimelineDetails.importance}`}>
+                    {selectedTimelineDetails.kind === 'event' && selectedTimelineDetails.source === 'industry' ? (
+                      <TimelineImportanceControl
+                        importance={selectedTimelineDetails.importance}
+                        label={`${selectedTimelineDetails.label} 详细信息分级`}
+                        onChange={(importance) => {
+                          changeTimelineImportance(selectedTimelineDetails.item.importanceKey, importance);
+                        }}
+                      />
+                    ) : importanceLabel(selectedTimelineDetails.importance)}
+                  </dd>
+                </div>
+              ) : null}
             </dl>
             <div className="timelineInfoDates">
               {renderInfoDateField('start', '开始', selectedTimelineDetails.start, `${selectedTimelineDetails.bounds.start} - ${selectedTimelineDetails.end}`)}
@@ -4340,14 +4958,14 @@ function noteSourceLabel(source) {
   const value = String(source || '').toLowerCase();
   if (value === 'wechat') return '微信输入';
   if (value === 'manual') return '手动补记';
-  return 'Investment News 今日要点';
+  return '其他输入';
 }
 
 function noteSourceMuted(source) {
   const value = String(source || '').toLowerCase();
   if (value === 'wechat') return 'ClawBot 自动记录';
   if (value === 'manual') return 'Web 手动记录';
-  return 'Investment News 自动汇总';
+  return '其他来源';
 }
 
 function noteStatusLabel(note) {
@@ -4360,10 +4978,40 @@ function noteDateKey(note) {
   return note?.note_date || String(note?.received_at || '').slice(0, 10);
 }
 
+function noteTimelineRange(note, riskRange = null) {
+  const fallback = noteDateKey(note);
+  const customCurve = note?.metadata?.custom_curve || {};
+  const customCurveDates = customCurve.enabled === true && Array.isArray(customCurve.points)
+    ? customCurve.points
+      .map((point) => String(point?.date || '').slice(0, 10))
+      .filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date))
+      .sort()
+    : [];
+  const ranges = [
+    [riskRange?.start, riskRange?.end],
+    [note?.metadata?.event_start_date, note?.metadata?.event_end_date],
+    [note?.metadata?.cycle_start_date, note?.metadata?.cycle_end_date],
+    [customCurveDates[0], customCurveDates.at(-1)],
+  ]
+    .map(([start, end]) => {
+      const normalizedStart = String(start || '').slice(0, 10);
+      const normalizedEnd = String(end || normalizedStart).slice(0, 10);
+      return /^\d{4}-\d{2}-\d{2}$/.test(normalizedStart)
+        ? { start: normalizedStart, end: normalizedEnd >= normalizedStart ? normalizedEnd : normalizedStart }
+        : null;
+    })
+    .filter(Boolean);
+  if (!ranges.length) return { start: fallback, end: fallback };
+  return {
+    start: ranges.map((range) => range.start).sort()[0],
+    end: ranges.map((range) => range.end).sort().at(-1),
+  };
+}
+
 const NOTE_RANK_MODES = [
+  { id: 'priority', label: '分级', short: '级' },
   { id: 'tags', label: '标签', short: '标' },
   { id: 'entities', label: '实体', short: '实' },
-  { id: 'priority', label: '分级', short: '级' },
   { id: 'source', label: '来源', short: '源' },
 ];
 
@@ -4402,6 +5050,22 @@ function noteRankValues(note, mode) {
 }
 
 function buildNoteRankItems(notes, mode) {
+  if (mode === 'priority') {
+    return [...notes]
+      .sort((a, b) => (
+        Number(notePriorityLevel(a).slice(1)) - Number(notePriorityLevel(b).slice(1))
+        || noteReceivedTime(b) - noteReceivedTime(a)
+        || noteTitle(a).localeCompare(noteTitle(b), 'zh-Hans-CN')
+      ))
+      .map((note) => ({
+        key: note.id,
+        label: noteTitle(note),
+        muted: `${formatNoteRecordTime(note, { seconds: false })} · ${noteSourceLabel(note.source)}`,
+        count: 1,
+        badge: notePriorityLevel(note).toUpperCase(),
+        note,
+      }));
+  }
   const itemMap = new Map();
   notes.forEach((note) => {
     noteRankValues(note, mode).forEach((value) => {
@@ -4445,17 +5109,23 @@ function readNotesTimelineState() {
     month: fallbackRange.start.slice(0, 7),
     rangeStart: fallbackRange.start,
     rangeEnd: fallbackRange.end,
+    showGlobalRange: true,
+    manualGlobalBounds: null,
   };
   if (typeof window === 'undefined') return fallback;
   try {
     const saved = JSON.parse(window.localStorage.getItem(NOTES_TIMELINE_STATE_STORAGE_KEY) || 'null');
     const savedMonth = /^\d{4}-\d{2}$/.test(saved?.month || '') ? saved.month : fallback.month;
-    const bounds = monthRangeForDate(`${savedMonth}-01`);
-    const savedStart = /^\d{4}-\d{2}-\d{2}$/.test(saved?.rangeStart || '') ? saved.rangeStart : bounds.start;
-    const savedEnd = /^\d{4}-\d{2}-\d{2}$/.test(saved?.rangeEnd || '') ? saved.rangeEnd : bounds.end;
-    const rangeStart = savedStart < bounds.start || savedStart > bounds.end ? bounds.start : savedStart;
-    const rangeEnd = savedEnd < rangeStart ? rangeStart : (savedEnd > bounds.end ? bounds.end : savedEnd);
-    return { month: savedMonth, rangeStart, rangeEnd };
+    const rangeStart = /^\d{4}-\d{2}-\d{2}$/.test(saved?.rangeStart || '') ? saved.rangeStart : fallback.rangeStart;
+    const savedEnd = /^\d{4}-\d{2}-\d{2}$/.test(saved?.rangeEnd || '') ? saved.rangeEnd : fallback.rangeEnd;
+    const rangeEnd = savedEnd < rangeStart ? rangeStart : savedEnd;
+    const manualStart = /^\d{4}-\d{2}-\d{2}$/.test(saved?.manualGlobalBounds?.start || '') ? saved.manualGlobalBounds.start : '';
+    const manualEnd = /^\d{4}-\d{2}-\d{2}$/.test(saved?.manualGlobalBounds?.end || '') ? saved.manualGlobalBounds.end : '';
+    const manualGlobalBounds = manualStart && manualEnd && manualEnd >= manualStart
+      ? { start: manualStart, end: manualEnd }
+      : null;
+    const showGlobalRange = saved?.showGlobalRange === true || !manualGlobalBounds;
+    return { month: savedMonth, rangeStart, rangeEnd, showGlobalRange, manualGlobalBounds };
   } catch {
     return fallback;
   }
@@ -4489,9 +5159,945 @@ function readNotesTimelineRowOrder() {
   }
 }
 
+function readNotesTimelineCustomCategories() {
+  if (typeof window === 'undefined') return [];
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(NOTES_TIMELINE_CUSTOM_CATEGORIES_STORAGE_KEY) || '[]');
+    return Array.isArray(saved)
+      ? saved.filter((item) => item?.id && item?.label).map((item) => ({
+          id: String(item.id),
+          label: String(item.label),
+          muted: String(item.muted || '自定义分类'),
+        }))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function readNotesTimelineObject(storageKey) {
+  if (typeof window === 'undefined') return {};
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(storageKey) || '{}');
+    return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+  } catch {
+    return {};
+  }
+}
+
 function readNotesRankCollapsed() {
   if (typeof window === 'undefined') return false;
   return window.localStorage.getItem(NOTES_RANK_COLLAPSED_STORAGE_KEY) === '1';
+}
+
+function readNotesRankWidth() {
+  if (typeof window === 'undefined') return 238;
+  const value = Number(window.localStorage.getItem(NOTES_RANK_WIDTH_STORAGE_KEY));
+  return Number.isFinite(value) ? Math.max(180, Math.min(420, value)) : 238;
+}
+
+function normalizeMarketBoardName(value) {
+  const name = String(value || '').trim();
+  return name.replace(/[ⅠⅡⅢⅣⅤⅥ]+$/u, '').trim() || name;
+}
+
+function readNotesMarketKlineState() {
+  const fallback = { visible: true, curvesVisible: true, curveOpacity: 100, instrument: NOTES_MARKET_INDEX_OPTIONS[0], boards: [], boardQuery: '' };
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(NOTES_MARKET_KLINE_STORAGE_KEY) || 'null');
+    const instrument = saved?.instrument?.secid && saved?.instrument?.name
+      ? { secid: String(saved.instrument.secid), name: String(saved.instrument.name), kind: String(saved.instrument.kind || 'index') }
+      : fallback.instrument;
+    if (instrument.kind !== 'index') instrument.name = normalizeMarketBoardName(instrument.name);
+    const savedBoards = Array.isArray(saved?.boards)
+      ? saved.boards
+        .filter((item) => item?.secid && item?.name)
+        .map((item) => ({ secid: String(item.secid), name: normalizeMarketBoardName(item.name), kind: String(item.kind || 'sector') }))
+      : [];
+    if (instrument.kind !== 'index' && !savedBoards.some((item) => item.secid === instrument.secid)) savedBoards.unshift(instrument);
+    const savedCurveOpacity = Number(saved?.curveOpacity);
+    return {
+      visible: saved?.visible !== false,
+      curvesVisible: saved?.curvesVisible !== false,
+      curveOpacity: Number.isFinite(savedCurveOpacity) ? Math.max(10, Math.min(100, savedCurveOpacity)) : fallback.curveOpacity,
+      instrument,
+      boards: Array.from(new Map(savedBoards.map((item) => [item.secid, item])).values()),
+      boardQuery: '',
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function noteRiskLevel(noteId, riskLevels) {
+  const value = Number(riskLevels?.[noteId]);
+  return value >= -3 && value <= 3 ? value : 0;
+}
+
+function isRiskNoteCategory(value) {
+  return String(value || '').trim().includes('风险');
+}
+
+function isEventNoteCategory(value) {
+  return /重要事件|事件/.test(String(value || '').trim());
+}
+
+function noteEventSetting(note) {
+  const metadata = note?.metadata || {};
+  const rawStartDate = String(metadata.event_start_date || '');
+  const rawEndDate = String(metadata.event_end_date || '');
+  const validStartDate = /^\d{4}-\d{2}-\d{2}$/.test(rawStartDate) ? rawStartDate : '';
+  const validEndDate = /^\d{4}-\d{2}-\d{2}$/.test(rawEndDate) ? rawEndDate : '';
+  const rawImportance = Math.max(0, Math.min(3, Number(metadata.event_importance) || 0));
+  const hasLegacyEvent = Boolean(validStartDate || validEndDate || rawImportance > 0);
+  const enabled = metadata.event_enabled === false
+    ? false
+    : metadata.event_enabled === true || hasLegacyEvent;
+  const fallbackDate = noteDateKey(note) || todayLocalDate();
+  const startDate = validStartDate || (validEndDate && validEndDate < fallbackDate ? validEndDate : fallbackDate);
+  const endDate = validEndDate && validEndDate >= startDate ? validEndDate : startDate;
+  return {
+    enabled,
+    startDate,
+    endDate,
+    importance: enabled ? rawImportance : 0,
+  };
+}
+
+function compactNoteEventDate(setting) {
+  const compact = (value) => String(value || '').slice(5).replace('-', '.');
+  if (!setting?.startDate) return '';
+  return setting.endDate && setting.endDate !== setting.startDate
+    ? `${compact(setting.startDate)}–${compact(setting.endDate)}`
+    : compact(setting.startDate);
+}
+
+function isCycleNoteCategory(value) {
+  return /产业链?周期|产业周期|周期/.test(String(value || '').trim());
+}
+
+function riskLevelFromNoteText(text) {
+  const value = String(text || '');
+  if (/高机会|高机遇/.test(value)) return -3;
+  if (/中机会|中机遇/.test(value)) return -2;
+  if (/低机会|低机遇|底机会/.test(value)) return -1;
+  if (/高风险/.test(value)) return 3;
+  if (/中风险/.test(value)) return 2;
+  if (/低风险/.test(value)) return 1;
+  if (/风险期/.test(value)) return 1;
+  if (/机会期/.test(value)) return -1;
+  if (/^\s*风险/.test(value)) return 1;
+  if (/^\s*(?:机会|机遇)/.test(value)) return -1;
+  return 0;
+}
+
+function validLocalDateKey(year, month, day) {
+  const date = new Date(Number(year), Number(month) - 1, Number(day));
+  if (
+    date.getFullYear() !== Number(year)
+    || date.getMonth() !== Number(month) - 1
+    || date.getDate() !== Number(day)
+  ) return '';
+  return dateKey(date);
+}
+
+function noteRecordedAtDate(note, fallbackDate = new Date()) {
+  const receivedAt = String(note?.received_at || '').trim();
+  if (!receivedAt) return fallbackDate;
+  const parsed = new Date(receivedAt);
+  return Number.isNaN(parsed.getTime()) ? fallbackDate : parsed;
+}
+
+function noteDateHintFromText(text, fallbackDate = new Date()) {
+  const value = String(text || '');
+  const fullDateMatch = value.match(/((?:19|20)\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*日?/);
+  if (fullDateMatch) {
+    const parsed = validLocalDateKey(fullDateMatch[1], fullDateMatch[2], fullDateMatch[3]);
+    if (parsed) return parsed;
+  }
+  const shortDateMatch = value.match(/(?:^|[^\d])(\d{1,2})\s*(?:月|[\-/.])\s*(\d{1,2})\s*日?(?:[^\d]|$)/);
+  if (shortDateMatch) {
+    const parsed = validLocalDateKey(fallbackDate.getFullYear(), shortDateMatch[1], shortDateMatch[2]);
+    if (parsed) return parsed;
+  }
+  const weekMatch = value.match(/(下周|下星期)\s*([1-7一二三四五六日天])/);
+  if (weekMatch) {
+    const weekdayMap = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 7, 天: 7 };
+    const targetWeekday = Number(weekMatch[2]) || weekdayMap[weekMatch[2]];
+    const currentWeekday = fallbackDate.getDay() || 7;
+    const date = new Date(fallbackDate);
+    date.setDate(date.getDate() + (7 - currentWeekday + targetWeekday));
+    return dateKey(date);
+  }
+  const dayOfMonthMatch = value.match(/(?:^|[^\d])([12]?\d|3[01])\s*号(?:[^\d]|$)/);
+  if (dayOfMonthMatch) {
+    const parsed = validLocalDateKey(fallbackDate.getFullYear(), fallbackDate.getMonth() + 1, dayOfMonthMatch[1]);
+    if (parsed) return parsed;
+  }
+  const relativeDays = [
+    { pattern: /后天/, offset: 2 },
+    { pattern: /明天/, offset: 1 },
+    { pattern: /今天|今日/, offset: 0 },
+    { pattern: /昨天|昨日/, offset: -1 },
+    { pattern: /前天/, offset: -2 },
+  ];
+  const relative = relativeDays.find((item) => item.pattern.test(value));
+  if (relative) {
+    const date = new Date(fallbackDate);
+    date.setDate(date.getDate() + relative.offset);
+    return dateKey(date);
+  }
+  return '';
+}
+
+function noteDateRangeHintFromText(text, fallbackDate = new Date()) {
+  const value = String(text || '');
+  const compactRiskMonthRange = value.match(/(?:^|[^\d])(\d{1,2})\s*[-—~～至到]\s*(\d{1,2})\s*月\s*(?:低|中|高)?(?:风险|机会)期/);
+  if (compactRiskMonthRange) {
+    const startMonth = Number(compactRiskMonthRange[1]);
+    const endMonth = Number(compactRiskMonthRange[2]);
+    const startYear = fallbackDate.getFullYear();
+    const endYear = endMonth < startMonth ? startYear + 1 : startYear;
+    const start = validLocalDateKey(startYear, startMonth, 1);
+    const end = validLocalDateKey(endYear, endMonth, new Date(endYear, endMonth, 0).getDate());
+    if (start && end) return { start, end };
+  }
+  const shorthandMonthRange = value.match(/(?:^|[^\d])(\d{1,2})\s*[-—~～至到]\s*(\d{1,2})\s*月?\s*(?:底|月底)/);
+  if (shorthandMonthRange) {
+    const startMonth = Number(shorthandMonthRange[1]);
+    const endMonth = Number(shorthandMonthRange[2]);
+    const startYear = fallbackDate.getFullYear();
+    const endYear = endMonth < startMonth ? startYear + 1 : startYear;
+    const start = validLocalDateKey(startYear, startMonth, 1);
+    const end = validLocalDateKey(endYear, endMonth, new Date(endYear, endMonth, 0).getDate());
+    if (start && end) return { start, end };
+  }
+  const crossMonthMatch = value.match(/(?:((?:19|20)\d{2})\s*年\s*)?(\d{1,2})\s*月\s*(上旬|中旬|下旬)?\s*(?:到|至|—|-)\s*(?:((?:19|20)\d{2})\s*年\s*)?(\d{1,2})\s*月\s*(上旬|中旬|下旬)?/);
+  if (crossMonthMatch) {
+    const startYear = Number(crossMonthMatch[1]) || fallbackDate.getFullYear();
+    const startMonth = Number(crossMonthMatch[2]);
+    const startPeriod = crossMonthMatch[3] || '';
+    const endYear = Number(crossMonthMatch[4]) || startYear;
+    const endMonth = Number(crossMonthMatch[5]);
+    const endPeriod = crossMonthMatch[6] || '';
+    const periodStart = startPeriod === '中旬' ? 11 : startPeriod === '下旬' ? 21 : 1;
+    const endMonthLastDay = new Date(endYear, endMonth, 0).getDate();
+    const periodEnd = endPeriod === '上旬' ? 10 : endPeriod === '中旬' ? 20 : endMonthLastDay;
+    const start = validLocalDateKey(startYear, startMonth, periodStart);
+    const end = validLocalDateKey(endYear, endMonth, periodEnd);
+    if (start && end) return { start, end };
+  }
+  const monthPeriodMatch = value.match(/(?:((?:19|20)\d{2})\s*年\s*)?(\d{1,2})\s*月\s*(上旬|中旬|下旬)/);
+  if (monthPeriodMatch) {
+    const year = Number(monthPeriodMatch[1]) || fallbackDate.getFullYear();
+    const month = Number(monthPeriodMatch[2]);
+    const period = monthPeriodMatch[3];
+    const lastDay = new Date(year, month, 0).getDate();
+    const bounds = period === '上旬'
+      ? { start: 1, end: 10 }
+      : period === '中旬'
+        ? { start: 11, end: 20 }
+        : { start: 21, end: lastDay };
+    const start = validLocalDateKey(year, month, bounds.start);
+    const end = validLocalDateKey(year, month, bounds.end);
+    if (start && end) return { start, end };
+  }
+  if (/(下周|下星期)(?!\s*[1-7一二三四五六日天])/.test(value)) {
+    const currentWeekday = fallbackDate.getDay() || 7;
+    const start = new Date(fallbackDate);
+    start.setDate(start.getDate() + (8 - currentWeekday));
+    const end = new Date(start);
+    end.setDate(end.getDate() + 6);
+    return { start: dateKey(start), end: dateKey(end) };
+  }
+  const date = noteDateHintFromText(value, fallbackDate);
+  return date ? { start: date, end: date } : null;
+}
+
+function noteDateFromText(text, fallbackDate = new Date()) {
+  return noteDateRangeHintFromText(text, fallbackDate)?.start || dateKey(fallbackDate);
+}
+
+function smoothChartPath(points) {
+  if (!points.length) return '';
+  if (points.length === 1) return `M ${points[0].x} ${points[0].y}`;
+  let path = `M ${points[0].x} ${points[0].y}`;
+  for (let index = 0; index < points.length - 1; index += 1) {
+    const previous = points[Math.max(0, index - 1)];
+    const current = points[index];
+    const next = points[index + 1];
+    const after = points[Math.min(points.length - 1, index + 2)];
+    const controlOneX = current.x + (next.x - previous.x) / 6;
+    const controlOneY = current.y + (next.y - previous.y) / 6;
+    const controlTwoX = next.x - (after.x - current.x) / 6;
+    const controlTwoY = next.y - (after.y - current.y) / 6;
+    path += ` C ${controlOneX} ${controlOneY}, ${controlTwoX} ${controlTwoY}, ${next.x} ${next.y}`;
+  }
+  return path;
+}
+
+function smoothMonotoneChartPath(points) {
+  if (!points.length) return '';
+  if (points.length === 1) return `M ${points[0].x} ${points[0].y}`;
+  const slopeBetween = (left, right) => {
+    const span = right.x - left.x;
+    return span > 0 ? (right.y - left.y) / span : null;
+  };
+  const monotoneTangent = (leftSlope, rightSlope, fallback) => {
+    const left = Number.isFinite(leftSlope) ? leftSlope : fallback;
+    const right = Number.isFinite(rightSlope) ? rightSlope : fallback;
+    if (!Number.isFinite(left) || !Number.isFinite(right) || left * right <= 0) return 0;
+    return (2 * left * right) / (left + right);
+  };
+  let path = `M ${points[0].x} ${points[0].y}`;
+  for (let index = 0; index < points.length - 1; index += 1) {
+    const current = points[index];
+    const next = points[index + 1];
+    const span = next.x - current.x;
+    if (span <= 0) {
+      path += ` L ${next.x} ${next.y}`;
+      continue;
+    }
+    const segmentSlope = (next.y - current.y) / span;
+    const previousSlope = index > 0 ? slopeBetween(points[index - 1], current) : segmentSlope;
+    const followingSlope = index + 2 < points.length ? slopeBetween(next, points[index + 2]) : segmentSlope;
+    let startTangent = monotoneTangent(previousSlope, segmentSlope, segmentSlope);
+    let endTangent = monotoneTangent(segmentSlope, followingSlope, segmentSlope);
+    if (Math.abs(segmentSlope) < 1e-9) {
+      startTangent = 0;
+      endTangent = 0;
+    } else {
+      const startRatio = startTangent / segmentSlope;
+      const endRatio = endTangent / segmentSlope;
+      const tangentLength = startRatio * startRatio + endRatio * endRatio;
+      if (tangentLength > 9) {
+        const scale = 3 / Math.sqrt(tangentLength);
+        startTangent = scale * startRatio * segmentSlope;
+        endTangent = scale * endRatio * segmentSlope;
+      }
+    }
+    const controlSpan = span / 3;
+    path += ` C ${current.x + controlSpan} ${current.y + startTangent * controlSpan}, ${next.x - controlSpan} ${next.y - endTangent * controlSpan}, ${next.x} ${next.y}`;
+  }
+  return path;
+}
+
+function smoothChartAreaPath(topPoints, bottomPoints) {
+  if (!topPoints.length || !bottomPoints.length) return '';
+  const bottomReversePath = smoothChartPath([...bottomPoints].reverse()).replace(/^M\s+/, 'L ');
+  return `${smoothChartPath(topPoints)} ${bottomReversePath} Z`;
+}
+
+function collectChartPeakSignals(chartData, field, valueSign = 1) {
+  const peaks = [];
+  let index = 0;
+  while (index < chartData.length) {
+    const value = Number(chartData[index]?.[field] || 0);
+    let runEnd = index;
+    while (runEnd + 1 < chartData.length && Number(chartData[runEnd + 1]?.[field] || 0) === value) runEnd += 1;
+    const previous = index > 0 ? Number(chartData[index - 1]?.[field] || 0) : -1;
+    const next = runEnd + 1 < chartData.length ? Number(chartData[runEnd + 1]?.[field] || 0) : -1;
+    if (value > 0 && value > previous && value > next) {
+      const peakIndex = (index + runEnd) / 2;
+      peaks.push({ index: peakIndex, startIndex: index, endIndex: runEnd, magnitude: value, value: value * valueSign });
+    }
+    index = runEnd + 1;
+  }
+  return peaks;
+}
+
+function NotesRiskChart({
+  days,
+  notes,
+  eventNotes,
+  cycleNotes,
+  categoryCurves = [],
+  customCurves = [],
+  selectedCustomCurveNode,
+  onCustomCurvePointAdd,
+  onCustomCurvePointPreview,
+  onCustomCurvePointCommit,
+  onCustomCurvePointSelect,
+  highlightedNoteId,
+  onCurveNoteHighlight,
+  onEventDoubleClick,
+  riskLevels,
+  riskRanges,
+  riskCurveStyle = {},
+  cycleCurveStyle = {},
+  viewportWidth,
+  sidebarWidth,
+  dayWidth,
+  marketCandles = [],
+  marketInstrument,
+  marketVisible,
+  curvesVisible,
+  curveOpacity,
+  marketLoading,
+  marketError,
+  marketBoardOptions = [],
+  marketSavedBoards = [],
+  marketBoardQuery,
+  onMarketIndexChange,
+  onMarketBoardChange,
+  onMarketBoardSearchChange,
+  onMarketBoardAdd,
+  onMarketBoardRemove,
+  onMarketVisibleChange,
+  onCurvesVisibleChange,
+  onCurveOpacityChange,
+}) {
+  const [addingMarketBoard, setAddingMarketBoard] = useState(false);
+  const [addingMarketBoardPending, setAddingMarketBoardPending] = useState(false);
+  const submitMarketBoard = async () => {
+    if (addingMarketBoardPending || !String(marketBoardQuery || '').trim()) return;
+    setAddingMarketBoardPending(true);
+    try {
+      if (await onMarketBoardAdd?.(marketBoardQuery)) setAddingMarketBoard(false);
+    } finally {
+      setAddingMarketBoardPending(false);
+    }
+  };
+  const width = Math.max(320, viewportWidth || 1000);
+  const height = 168;
+  const padding = { top: 20, bottom: 28 };
+  const riskCurveColor = /^#[0-9a-f]{6}$/i.test(riskCurveStyle?.color || '') ? riskCurveStyle.color : '#f17bc1';
+  const riskCurveDashArray = curveLineDashArray(riskCurveStyle?.lineStyle);
+  const cycleCurveColor = /^#[0-9a-f]{6}$/i.test(cycleCurveStyle?.color || '') ? cycleCurveStyle.color : '#eecb53';
+  const cycleCurveDashArray = curveLineDashArray(cycleCurveStyle?.lineStyle);
+  const chartData = useMemo(() => days.map((day) => {
+    const dayNotes = notes.filter((note) => {
+      const range = riskRanges?.[note.id];
+      const start = range?.start || noteDateKey(note);
+      const end = range?.end || start;
+      return day.key >= start && day.key <= end;
+    });
+    const levels = dayNotes.map((note) => noteRiskLevel(note.id, riskLevels));
+    const risk = levels.filter((level) => level > 0).reduce((sum, level) => sum + level, 0);
+    const opportunity = levels.filter((level) => level < 0).reduce((sum, level) => sum + Math.abs(level), 0);
+    const cycleLevel = (cycleNotes || [])
+      .filter((note) => {
+        const start = note?.metadata?.cycle_start_date || noteDateKey(note);
+        const end = note?.metadata?.cycle_end_date || start;
+        return day.key >= start && day.key <= end;
+      })
+      .reduce((sum, note) => sum + Math.max(0, Math.min(3, Number(note?.metadata?.cycle_level) || 0)), 0);
+    return { ...day, risk, opportunity, cycleLevel, net: risk - opportunity, count: dayNotes.length };
+  }), [cycleNotes, days, notes, riskLevels, riskRanges]);
+  const categoryCurveSeries = useMemo(() => categoryCurves.map((curve) => ({
+    ...curve,
+    values: days.map((day) => (curve.notes || []).reduce((sum, note) => {
+      const setting = noteCategoryCurveSetting(note, curve.id);
+      return day.key >= setting.start_date && day.key <= setting.end_date
+        ? sum + setting.importance
+        : sum;
+    }, 0)),
+  })), [categoryCurves, days]);
+  const peakRisk = Math.max(0, ...chartData.map((day) => day.risk));
+  const peakOpportunity = Math.max(0, ...chartData.map((day) => day.opportunity));
+  const peakCycleLevel = Math.max(0, ...chartData.map((day) => day.cycleLevel));
+  const peakCategoryLevel = Math.max(0, ...categoryCurveSeries.flatMap((curve) => curve.values));
+  const peakCustomLevel = Math.max(0, ...customCurves.flatMap((curve) => curve.points.map((point) => Math.abs(point.value))));
+  const scaleMax = Math.max(customCurves.length ? 6 : 1, peakRisk, peakOpportunity, peakCycleLevel, peakCategoryLevel, peakCustomLevel);
+  const totalRisk = chartData.reduce((sum, day) => sum + day.risk, 0);
+  const totalOpportunity = chartData.reduce((sum, day) => sum + day.opportunity, 0);
+  const netScore = totalRisk - totalOpportunity;
+  const plotHeight = height - padding.top - padding.bottom;
+  const zeroY = padding.top + plotHeight / 2;
+  const xForIndex = (index) => Math.min(width, sidebarWidth + dayWidth * (index + 0.5));
+  const yForValue = (value) => zeroY - (value / scaleMax) * (plotHeight / 2);
+  const zeroPoints = chartData.map((_, index) => ({ x: xForIndex(index), y: zeroY }));
+  const riskPoints = chartData.map((day, index) => ({ x: xForIndex(index), y: yForValue(-day.risk) }));
+  const opportunityPoints = chartData.map((day, index) => ({ x: xForIndex(index), y: yForValue(day.opportunity) }));
+  const cyclePoints = chartData.map((day, index) => ({ x: xForIndex(index), y: yForValue(day.cycleLevel) }));
+  const categoryCurvePoints = categoryCurveSeries.map((curve) => ({
+    ...curve,
+    points: curve.values.map((value, index) => ({ x: xForIndex(index), y: yForValue(value) })),
+  }));
+  const dayIndexByKey = new Map(days.map((day, index) => [day.key, index]));
+  const customCurveRenderData = customCurves.map((curve) => {
+    const allRenderPoints = curve.points.map((point) => ({
+      ...point,
+      x: sidebarWidth + dayWidth * (diffDays(days[0]?.key || point.date, point.date) + 0.5),
+      y: yForValue(point.value),
+    }));
+    return {
+      ...curve,
+      allRenderPoints,
+      renderPoints: allRenderPoints.filter((point) => dayIndexByKey.has(point.date)),
+    };
+  });
+  const singlePointCustomCurveRenderData = customCurveRenderData.filter((curve) => curve.allRenderPoints.length === 1 && curve.renderPoints.length === 1);
+  const customCurvePlotRight = Math.min(width, sidebarWidth + dayWidth * chartData.length);
+  const customCurvePointFromPointer = (event) => {
+    const svg = event.currentTarget.ownerSVGElement || event.currentTarget;
+    const rect = svg?.getBoundingClientRect();
+    if (!rect?.width || !rect?.height || !days.length) return null;
+    const chartX = ((event.clientX - rect.left) / rect.width) * width;
+    const chartY = ((event.clientY - rect.top) / rect.height) * height;
+    const dayIndex = Math.max(0, Math.min(days.length - 1, Math.round((chartX - sidebarWidth) / dayWidth - 0.5)));
+    const rawValue = ((zeroY - chartY) / (plotHeight / 2)) * scaleMax;
+    return {
+      date: days[dayIndex]?.key,
+      value: Math.round(Math.max(-6, Math.min(6, rawValue)) * 10) / 10,
+    };
+  };
+  const addCustomCurvePointNextTo = (curve, anchorPoint) => {
+    const usedDates = new Set(curve.points.map((point) => point.date));
+    const anchorIndex = dayIndexByKey.get(anchorPoint.date) ?? 0;
+    let candidateDate = '';
+    for (let distance = 1; distance < days.length && !candidateDate; distance += 1) {
+      const nextDate = days[anchorIndex + distance]?.key;
+      const previousDate = days[anchorIndex - distance]?.key;
+      if (nextDate && !usedDates.has(nextDate)) candidateDate = nextDate;
+      else if (previousDate && !usedDates.has(previousDate)) candidateDate = previousDate;
+    }
+    if (!candidateDate) {
+      candidateDate = addDays(anchorPoint.date, 1);
+      while (usedDates.has(candidateDate)) candidateDate = addDays(candidateDate, 1);
+    }
+    onCustomCurvePointAdd?.(curve.note.id, { date: candidateDate, value: anchorPoint.value });
+  };
+  const startCustomCurvePointDrag = (event, curve, point) => {
+    event.preventDefault();
+    event.stopPropagation();
+    onCustomCurvePointSelect?.(curve.note.id, point.id);
+    let latestPoint = { date: point.date, value: point.value };
+    const sourceTarget = event.currentTarget;
+    const pointerPoint = (pointerEvent) => customCurvePointFromPointer({
+      clientX: pointerEvent.clientX,
+      clientY: pointerEvent.clientY,
+      currentTarget: sourceTarget,
+    });
+    const onPointerMove = (moveEvent) => {
+      const next = pointerPoint(moveEvent);
+      if (!next?.date) return;
+      latestPoint = next;
+      onCustomCurvePointPreview?.(curve.note.id, point.id, next);
+    };
+    const onPointerUp = () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      onCustomCurvePointCommit?.(curve.note.id, point.id, latestPoint);
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+  };
+  const visibleMarketCandles = marketVisible
+    ? marketCandles.filter((candle) => dayIndexByKey.has(candle.date))
+    : [];
+  const marketLow = visibleMarketCandles.length ? Math.min(...visibleMarketCandles.map((candle) => Number(candle.low))) : 0;
+  const marketHigh = visibleMarketCandles.length ? Math.max(...visibleMarketCandles.map((candle) => Number(candle.high))) : 0;
+  const marketSpan = Math.max(0.0001, marketHigh - marketLow);
+  const marketTop = padding.top + 3;
+  const marketBottom = height - padding.bottom - 2;
+  const marketY = (value) => marketBottom - ((Number(value) - marketLow) / marketSpan) * (marketBottom - marketTop);
+  // Keep every candle proportional to the timeline's current day slot. A fixed
+  // upper bound made candles stay narrow while the date axis zoomed, leaving
+  // increasingly large visual gaps between adjacent trading days.
+  const marketBodyWidth = Math.max(0.6, dayWidth * 0.78);
+  const marketCandleMarks = visibleMarketCandles.map((candle) => {
+    const dayIndex = dayIndexByKey.get(candle.date);
+    const openY = marketY(candle.open);
+    const closeY = marketY(candle.close);
+    return {
+      ...candle,
+      x: xForIndex(dayIndex),
+      openY,
+      closeY,
+      highY: marketY(candle.high),
+      lowY: marketY(candle.low),
+      bodyY: Math.min(openY, closeY),
+      bodyHeight: Math.max(1, Math.abs(closeY - openY)),
+      rising: Number(candle.close) >= Number(candle.open),
+    };
+  });
+  const eventDots = days.flatMap((day, dayIndex) => {
+    const dayEvents = (eventNotes || [])
+      .filter((note) => {
+        const setting = noteEventSetting(note);
+        return setting.importance > 0 && setting.startDate === day.key;
+      })
+      .sort((a, b) => noteEventSetting(b).importance - noteEventSetting(a).importance);
+    const verticalSpacing = dayEvents.length > 1
+      ? Math.min(10, Math.max(4, (zeroY - padding.top - 15) / (dayEvents.length - 1)))
+      : 0;
+    return dayEvents.map((note, eventIndex) => {
+      const eventSetting = noteEventSetting(note);
+      return {
+        note,
+        eventSetting,
+        x: xForIndex(dayIndex),
+        y: zeroY - 10 - eventIndex * verticalSpacing,
+        markerWidth: 2.2 + eventSetting.importance * 0.75,
+        markerHeight: 2.6 + eventSetting.importance * 1.1,
+      };
+    });
+  });
+  const highlightedNote = [...(notes || []), ...(eventNotes || []), ...(cycleNotes || [])]
+    .find((note) => note.id === highlightedNoteId);
+  const highlightedRiskLevel = highlightedNote ? noteRiskLevel(highlightedNote.id, riskLevels) : 0;
+  const highlightedRiskRange = highlightedNote ? riskRanges?.[highlightedNote.id] : null;
+  const highlightedRiskStart = highlightedRiskRange?.start || (highlightedNote ? noteDateKey(highlightedNote) : '');
+  const highlightedRiskEnd = highlightedRiskRange?.end || highlightedRiskStart;
+  const highlightedCycleLevel = Math.max(0, Math.min(3, Number(highlightedNote?.metadata?.cycle_level) || 0));
+  const highlightedCycleStart = highlightedNote?.metadata?.cycle_start_date || (highlightedNote ? noteDateKey(highlightedNote) : '');
+  const highlightedCycleEnd = highlightedNote?.metadata?.cycle_end_date || highlightedCycleStart;
+  const highlightedRiskPoints = chartData.map((day, index) => ({
+    x: xForIndex(index),
+    y: yForValue(day.key >= highlightedRiskStart && day.key <= highlightedRiskEnd ? -highlightedRiskLevel : 0),
+  }));
+  const highlightedCyclePoints = chartData.map((day, index) => ({
+    x: xForIndex(index),
+    y: yForValue(day.key >= highlightedCycleStart && day.key <= highlightedCycleEnd ? highlightedCycleLevel : 0),
+  }));
+  const highlightNotesAtCurvePoint = (event, curveType, curveConfig = null) => {
+    const svg = event.currentTarget.ownerSVGElement;
+    const rect = svg?.getBoundingClientRect();
+    if (!rect?.width || !days.length) return;
+    const chartX = ((event.clientX - rect.left) / rect.width) * width;
+    const dayIndex = Math.max(0, Math.min(days.length - 1, Math.round((chartX - sidebarWidth) / dayWidth - 0.5)));
+    const dayKey = days[dayIndex]?.key;
+    if (!dayKey) return;
+    const activeInRange = (note, startField, endField) => {
+      const start = note?.metadata?.[startField] || noteDateKey(note);
+      const end = note?.metadata?.[endField] || start;
+      return dayKey >= start && dayKey <= end;
+    };
+    let linkedNotes = [];
+    if (curveType === 'risk' || curveType === 'opportunity') {
+      linkedNotes = (notes || []).filter((note) => {
+        const range = riskRanges?.[note.id];
+        const start = range?.start || noteDateKey(note);
+        const end = range?.end || start;
+        const level = noteRiskLevel(note.id, riskLevels);
+        return dayKey >= start && dayKey <= end && (curveType === 'risk' ? level > 0 : level < 0);
+      });
+    } else if (curveType === 'event') {
+      linkedNotes = (eventNotes || []).filter((note) => {
+        const setting = noteEventSetting(note);
+        return setting.enabled && dayKey >= setting.startDate && dayKey <= setting.endDate;
+      });
+    } else if (curveType === 'cycle') {
+      linkedNotes = (cycleNotes || []).filter((note) => Number(note?.metadata?.cycle_level) > 0 && activeInRange(note, 'cycle_start_date', 'cycle_end_date'));
+    } else if (curveType === 'category' && curveConfig) {
+      linkedNotes = (curveConfig.notes || []).filter((note) => {
+        const setting = noteCategoryCurveSetting(note, curveConfig.id);
+        return setting.importance > 0 && dayKey >= setting.start_date && dayKey <= setting.end_date;
+      });
+    }
+    onCurveNoteHighlight?.({
+      ids: linkedNotes.map((note) => note.id),
+      tone: curveType,
+      ...(curveConfig?.color ? { color: curveConfig.color } : {}),
+    });
+  };
+  const clearCurveNoteHighlight = () => onCurveNoteHighlight?.({ ids: [], tone: '' });
+  const riskPeakSignals = collectChartPeakSignals(chartData, 'risk', -1);
+  const opportunityPeakSignals = collectChartPeakSignals(chartData, 'opportunity', 1);
+  const tickIndexes = Array.from(new Set([0, Math.floor((chartData.length - 1) / 2), chartData.length - 1])).filter((index) => index >= 0);
+  const balanceStatus = netScore > 0 ? `风险占优 +${netScore}` : netScore < 0 ? `机会占优 ${netScore}` : '风险机会平衡';
+
+  return (
+    <section className="notesRiskOverview" aria-label={`笔记风险机会趋势，风险${totalRisk}，机会${totalOpportunity}，净值${netScore}`}>
+      <div className="notesRiskHead">
+        <div>
+          <b>全局风险提示</b>
+          <span>{balanceStatus} · 风险 +{totalRisk} · 机会 -{totalOpportunity} · 风险类型 {notes.length} 条</span>
+        </div>
+        <div className="notesRiskLegend" aria-label="图例">
+          <span><i className="notesRiskLegendCycle" style={{ background: cycleCurveColor }} />产业链周期 1～3级</span>
+          <span><i className="notesRiskLegendEvent" />事件倒三角 1～3级</span>
+          <span><i className="notesRiskLegendHigh" style={{ background: riskCurveColor }} />↓ +1～+3 风险</span>
+          <span><i className="notesRiskLegendBase" />↑ -1～-3 机会</span>
+          {categoryCurves.map((curve) => <span key={curve.id}><i style={{ background: curve.color }} />{curve.label}</span>)}
+          {customCurves.map((curve) => <span key={`custom-${curve.note.id}`}><i className="notesRiskLegendCustom" style={{ background: curve.color }} />{curve.label} · 自定义</span>)}
+        </div>
+      </div>
+      <aside className="notesMarketControls" style={{ width: `${Math.max(96, sidebarWidth - 16)}px` }}>
+        <label>
+          <span>大盘</span>
+          <select value={marketInstrument?.kind === 'index' ? marketInstrument.secid : ''} onChange={(event) => onMarketIndexChange?.(event.target.value)}>
+            <option value="" disabled>选择指数</option>
+            {NOTES_MARKET_INDEX_OPTIONS.map((item) => <option key={item.secid} value={item.secid}>{item.name}</option>)}
+          </select>
+        </label>
+        <label className="notesMarketBoardSelect">
+          <span>板块</span>
+          <select
+            value={marketInstrument?.kind !== 'index' ? marketInstrument?.secid || '' : ''}
+            onChange={(event) => onMarketBoardChange?.(event.target.value)}
+          >
+            <option value="">{marketSavedBoards.length ? '选择板块' : '先添加板块'}</option>
+            {marketSavedBoards.map((item) => <option key={item.secid} value={item.secid}>{item.name}</option>)}
+          </select>
+          <button type="button" aria-label="添加板块" title="搜索并添加板块" onClick={() => setAddingMarketBoard((current) => !current)}>＋</button>
+          <button
+            type="button"
+            aria-label="删除当前板块"
+            title={marketInstrument?.kind !== 'index' ? `删除 ${marketInstrument?.name || '当前板块'}` : '请先选择要删除的板块'}
+            disabled={marketInstrument?.kind === 'index' || !marketInstrument?.secid}
+            onClick={() => onMarketBoardRemove?.(marketInstrument.secid)}
+          >－</button>
+        </label>
+        {addingMarketBoard ? (
+          <div className="notesMarketBoardAdder">
+            <input
+              list="notes-market-board-options"
+              value={marketBoardQuery || ''}
+              onChange={(event) => onMarketBoardSearchChange?.(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key !== 'Enter') return;
+                event.preventDefault();
+                submitMarketBoard();
+              }}
+              placeholder="搜索板块名称"
+              autoFocus
+            />
+            <button type="button" disabled={addingMarketBoardPending || !String(marketBoardQuery || '').trim()} onClick={submitMarketBoard}>
+              {addingMarketBoardPending ? '搜索中' : '添加'}
+            </button>
+          <datalist id="notes-market-board-options">
+            {marketBoardOptions.map((item) => <option key={item.secid} value={item.name}>{item.kind === 'concept' ? '概念' : '行业'}</option>)}
+          </datalist>
+          </div>
+        ) : null}
+        <button type="button" onClick={() => onMarketVisibleChange?.(!marketVisible)}>{marketVisible ? '隐藏 K线' : '显示 K线'}</button>
+        <button type="button" onClick={() => onCurvesVisibleChange?.(!curvesVisible)}>{curvesVisible ? '隐藏曲线' : '显示曲线'}</button>
+        <label className="notesMarketOpacityControl">
+          <span>透明</span>
+          <input
+            type="range"
+            min="10"
+            max="100"
+            step="5"
+            value={curveOpacity}
+            aria-label="曲线透明度"
+            onChange={(event) => onCurveOpacityChange?.(Number(event.target.value))}
+          />
+          <output>{curveOpacity}%</output>
+        </label>
+        <small title={marketError || marketInstrument?.name || ''}>
+          {marketLoading ? '行情载入中…' : marketError ? '行情暂不可用' : marketInstrument?.name || '未选择行情'}
+        </small>
+      </aside>
+      <svg className="notesRiskChart" viewBox={`0 0 ${width} ${height}`} role="img" aria-labelledby="notes-risk-chart-title notes-risk-chart-desc" preserveAspectRatio="none">
+        <title id="notes-risk-chart-title">笔记风险趋势图</title>
+        <desc id="notes-risk-chart-desc">黄色曲线表示产业链周期，橙色倒三角表示事件，风险曲线位于零轴下方且风险越高越红，绿色机会位于零轴上方。</desc>
+        <defs>
+          <linearGradient id="notes-risk-base-fill" gradientUnits="userSpaceOnUse" x1="0" y1={zeroY} x2="0" y2={padding.top}>
+            <stop offset="0%" stopColor="#2f7659" stopOpacity="0.08" />
+            <stop offset="100%" stopColor="#58d69a" stopOpacity="0.48" />
+          </linearGradient>
+          <linearGradient id="notes-risk-high-fill" gradientUnits="userSpaceOnUse" x1="0" y1={zeroY} x2="0" y2={height - padding.bottom}>
+            <stop offset="0%" stopColor={riskCurveColor} stopOpacity="0.1" />
+            <stop offset="72%" stopColor={riskCurveColor} stopOpacity="0.55" />
+            <stop offset="100%" stopColor="#ff263d" stopOpacity="0.68" />
+          </linearGradient>
+          <linearGradient id="notes-risk-high-line" gradientUnits="userSpaceOnUse" x1="0" y1={zeroY} x2="0" y2={height - padding.bottom}>
+            <stop offset="0%" stopColor={riskCurveColor} />
+            <stop offset="76%" stopColor={riskCurveColor} />
+            <stop offset="100%" stopColor="#ff263d" />
+          </linearGradient>
+          <linearGradient id="notes-risk-cycle-fill" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={cycleCurveColor} stopOpacity="0.5" />
+            <stop offset="100%" stopColor={cycleCurveColor} stopOpacity="0.08" />
+          </linearGradient>
+          <clipPath id="notes-risk-custom-curve-clip">
+            <rect x={sidebarWidth} y="0" width={Math.max(0, customCurvePlotRight - sidebarWidth)} height={height} />
+          </clipPath>
+        </defs>
+        {[-1, -0.5, 0, 0.5, 1].map((ratio) => (
+          ratio === 0 && !curvesVisible
+            ? null
+            : <line key={ratio} className={ratio === 0 ? 'notesRiskZeroLine' : 'notesRiskGridLine'} x1={sidebarWidth} x2={Math.min(width, sidebarWidth + dayWidth * chartData.length)} y1={yForValue(scaleMax * ratio)} y2={yForValue(scaleMax * ratio)} />
+        ))}
+        {marketCandleMarks.length ? (
+          <g className="notesMarketKlineLayer" aria-label={`${marketInstrument?.name || '行情'} 日K线`}>
+            {marketCandleMarks.map((candle) => (
+              <g className={candle.rising ? 'notesMarketCandle notesMarketCandleUp' : 'notesMarketCandle notesMarketCandleDown'} key={candle.date}>
+                <line x1={candle.x} x2={candle.x} y1={candle.highY} y2={candle.lowY} />
+                <rect x={candle.x - marketBodyWidth / 2} y={candle.bodyY} width={marketBodyWidth} height={candle.bodyHeight}>
+                  <title>{`${candle.date} ${marketInstrument?.name || ''}：开 ${candle.open}，高 ${candle.high}，低 ${candle.low}，收 ${candle.close}`}</title>
+                </rect>
+              </g>
+            ))}
+          </g>
+        ) : null}
+        {curvesVisible ? (
+          <g className="notesRiskCurveLayers" style={{ opacity: Math.max(0.1, Math.min(1, Number(curveOpacity) / 100)) }}>
+            <path className="notesRiskCycleArea" d={smoothChartAreaPath(cyclePoints, zeroPoints)} />
+            <path className="notesRiskCycleLine" d={smoothChartPath(cyclePoints)} style={{ stroke: cycleCurveColor, strokeDasharray: cycleCurveDashArray || undefined, strokeOpacity: 0.82 }} />
+            {categoryCurvePoints.filter((curve) => curve.values.some((value) => value > 0)).map((curve) => (
+              <path
+                className="notesRiskCategoryCurveLine"
+                d={smoothChartPath(curve.points)}
+                key={`category-curve-${curve.id}`}
+                style={{ stroke: curve.color, strokeDasharray: curveLineDashArray(curve.lineStyle) || undefined }}
+              />
+            ))}
+            {singlePointCustomCurveRenderData.map((curve) => (
+              <line
+                className="notesRiskCustomCurveSingleGuide"
+                key={`custom-curve-single-guide-${curve.note.id}`}
+                x1={sidebarWidth}
+                x2={customCurvePlotRight}
+                y1={curve.renderPoints[0].y}
+                y2={curve.renderPoints[0].y}
+                style={{ stroke: curve.color }}
+              />
+            ))}
+            {customCurveRenderData.filter((curve) => curve.allRenderPoints.length >= 2).map((curve) => (
+              <path
+                className="notesRiskCustomCurveLine"
+                d={smoothMonotoneChartPath(curve.allRenderPoints)}
+                key={`custom-curve-${curve.note.id}`}
+                clipPath="url(#notes-risk-custom-curve-clip)"
+                style={{ stroke: curve.color, strokeDasharray: curveLineDashArray(curve.lineStyle) || undefined }}
+              />
+            ))}
+            <path className="notesRiskHighArea" d={smoothChartAreaPath(zeroPoints, riskPoints)} />
+            <path className="notesRiskBaseArea" d={smoothChartAreaPath(opportunityPoints, zeroPoints)} />
+            <path className="notesRiskHighLine" d={smoothChartPath(riskPoints)} style={{ strokeDasharray: riskCurveDashArray || undefined }} />
+            <path className="notesRiskBaseLine" d={smoothChartPath(opportunityPoints)} style={{ strokeDasharray: riskCurveDashArray || undefined }} />
+            {highlightedRiskLevel > 0 ? <path className="notesRiskHoverArea notesRiskHoverAreaRisk" d={smoothChartAreaPath(zeroPoints, highlightedRiskPoints)} style={{ fill: riskCurveColor }} /> : null}
+            {highlightedRiskLevel < 0 ? <path className="notesRiskHoverArea notesRiskHoverAreaOpportunity" d={smoothChartAreaPath(highlightedRiskPoints, zeroPoints)} /> : null}
+            {highlightedCycleLevel > 0 ? <path className="notesRiskHoverArea notesRiskHoverAreaCycle" d={smoothChartAreaPath(highlightedCyclePoints, zeroPoints)} style={{ fill: cycleCurveColor }} /> : null}
+            {customCurveRenderData
+              .filter((curve) => curve.note.id === highlightedNoteId && curve.allRenderPoints.length >= 2)
+              .map((curve) => (
+                <path
+                  className="notesRiskCustomCurveHighlighted"
+                  d={smoothMonotoneChartPath(curve.allRenderPoints)}
+                  key={`custom-curve-highlight-${curve.note.id}`}
+                  clipPath="url(#notes-risk-custom-curve-clip)"
+                  style={{
+                    stroke: curve.color,
+                    strokeDasharray: curveLineDashArray(curve.lineStyle) || undefined,
+                    '--custom-curve-color': curve.color,
+                  }}
+                />
+              ))}
+            <path className="notesRiskCurveHitArea" d={smoothChartPath(riskPoints)} onPointerMove={(event) => highlightNotesAtCurvePoint(event, 'risk')} onPointerLeave={clearCurveNoteHighlight} />
+            <path className="notesRiskCurveHitArea" d={smoothChartPath(opportunityPoints)} onPointerMove={(event) => highlightNotesAtCurvePoint(event, 'opportunity')} onPointerLeave={clearCurveNoteHighlight} />
+            <path className="notesRiskCurveHitArea" d={smoothChartPath(cyclePoints)} onPointerMove={(event) => highlightNotesAtCurvePoint(event, 'cycle')} onPointerLeave={clearCurveNoteHighlight} />
+            {categoryCurvePoints.filter((curve) => curve.values.some((value) => value > 0)).map((curve) => (
+              <path
+                className="notesRiskCurveHitArea"
+                d={smoothChartPath(curve.points)}
+                key={`category-curve-hit-${curve.id}`}
+                onPointerMove={(event) => highlightNotesAtCurvePoint(event, 'category', curve)}
+                onPointerLeave={clearCurveNoteHighlight}
+              />
+            ))}
+            {singlePointCustomCurveRenderData.map((curve) => (
+              <line
+                className="notesRiskCustomCurveHitArea"
+                key={`custom-curve-single-hit-${curve.note.id}`}
+                x1={sidebarWidth}
+                x2={customCurvePlotRight}
+                y1={curve.renderPoints[0].y}
+                y2={curve.renderPoints[0].y}
+                onDoubleClick={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  const point = customCurvePointFromPointer(event);
+                  if (point?.date) onCustomCurvePointAdd?.(curve.note.id, point);
+                }}
+              >
+                <title>当前只有一个可见节点，双击虚线添加第二个节点</title>
+              </line>
+            ))}
+            {customCurveRenderData.filter((curve) => curve.allRenderPoints.length >= 2).map((curve) => (
+              <path
+                className="notesRiskCustomCurveHitArea"
+                d={smoothMonotoneChartPath(curve.allRenderPoints)}
+                key={`custom-curve-hit-${curve.note.id}`}
+                clipPath="url(#notes-risk-custom-curve-clip)"
+                onDoubleClick={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  const point = customCurvePointFromPointer(event);
+                  if (point?.date) onCustomCurvePointAdd?.(curve.note.id, point);
+                }}
+              >
+                <title>双击添加节点</title>
+              </path>
+            ))}
+            {riskPeakSignals.map((peakSignal) => (
+              <g className="notesRiskPeakMarker notesRiskPeakMarkerRisk" aria-label={`风险峰值 ${peakSignal.magnitude}`} key={`risk-peak-${peakSignal.index}`}>
+                <line x1={xForIndex(peakSignal.index)} x2={xForIndex(peakSignal.index)} y1={yForValue(peakSignal.value)} y2={height + 48} style={{ stroke: riskCurveColor }} />
+              </g>
+            ))}
+            {opportunityPeakSignals.map((peakSignal) => (
+              <g className="notesRiskPeakMarker notesRiskPeakMarkerOpportunity" aria-label={`机会峰值 ${peakSignal.magnitude}`} key={`opportunity-peak-${peakSignal.index}`}>
+                <line x1={xForIndex(peakSignal.index)} x2={xForIndex(peakSignal.index)} y1={yForValue(peakSignal.value)} y2={height + 48} />
+              </g>
+            ))}
+            {chartData.map((day, index) => (
+              <circle className="notesRiskHitPoint" key={day.key} cx={xForIndex(index)} cy={yForValue(-day.net)} r="9">
+                <title>{day.key}：{day.count} 条笔记，风险 +{day.risk}，机会 -{day.opportunity}，净值 {day.net > 0 ? `+${day.net}` : day.net}</title>
+              </circle>
+            ))}
+          </g>
+        ) : null}
+        {tickIndexes.map((index) => (
+          <text className="notesRiskAxisLabel" key={chartData[index]?.key} x={xForIndex(index)} y={height - 7} textAnchor="middle">
+            {chartData[index]?.key?.slice(5)}
+          </text>
+        ))}
+        {curvesVisible ? eventDots.map(({ note, eventSetting, x, y, markerWidth, markerHeight }) => (
+          <polygon
+            className={`notesRiskEventMarker notesRiskEventMarker-${eventSetting.importance} ${highlightedNoteId === note.id ? 'notesRiskEventMarkerHighlighted' : ''}`}
+            key={`event-dot-${note.id}`}
+            points={`${x - markerWidth},${y - markerHeight / 2} ${x + markerWidth},${y - markerHeight / 2} ${x},${y + markerHeight / 2}`}
+            onPointerEnter={() => onCurveNoteHighlight?.({ ids: [note.id], tone: 'event' })}
+            onPointerLeave={clearCurveNoteHighlight}
+            onDoubleClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              onEventDoubleClick?.(note);
+            }}
+          >
+            <title>{`${noteTitle(note)} · ${eventSetting.startDate}${eventSetting.endDate !== eventSetting.startDate ? ` 至 ${eventSetting.endDate}` : ''} · ${eventSetting.importance}级 · 双击定位标签`}</title>
+          </polygon>
+        )) : null}
+        {curvesVisible ? customCurveRenderData.flatMap((curve) => curve.renderPoints.map((point) => (
+          <g
+            className="notesRiskCustomCurveNodeLayer"
+            key={`custom-curve-node-${curve.note.id}-${point.id}`}
+            style={{ '--custom-curve-color': curve.color }}
+          >
+            <circle
+              className="notesRiskCustomCurveNodeHit"
+              cx={point.x}
+              cy={point.y}
+              r="9"
+              onPointerDown={(event) => startCustomCurvePointDrag(event, curve, point)}
+              onClick={(event) => {
+                event.stopPropagation();
+                onCustomCurvePointSelect?.(curve.note.id, point.id);
+              }}
+              onDoubleClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                addCustomCurvePointNextTo(curve, point);
+              }}
+            >
+              <title>{`${curve.label} · ${point.date} · ${point.value}级；拖拽调整，点击查看详情${curve.allRenderPoints.length === 1 ? '，双击添加第二个节点' : ''}`}</title>
+            </circle>
+            <circle
+              className={`notesRiskCustomCurveNode ${selectedCustomCurveNode?.noteId === curve.note.id && selectedCustomCurveNode?.nodeId === point.id ? 'notesRiskCustomCurveNodeSelected' : ''}`}
+              cx={point.x}
+              cy={point.y}
+              r={selectedCustomCurveNode?.noteId === curve.note.id && selectedCustomCurveNode?.nodeId === point.id ? 4.2 : 2}
+            />
+          </g>
+        ))) : null}
+      </svg>
+    </section>
+  );
 }
 
 function buildMonthWeeks(monthKey) {
@@ -4513,36 +6119,174 @@ function buildMonthWeeks(monthKey) {
   ));
 }
 
-function NotesPage({ searchTarget }) {
+function NotesPage({ searchTarget, onOpenIndustryLabel, industryCycleOptions = [] }) {
   const initialTimelineState = useMemo(() => readNotesTimelineState(), []);
+  const initialMarketKlineState = useMemo(() => readNotesMarketKlineState(), []);
   const [month, setMonth] = useState(() => initialTimelineState.month);
   const [rangeStart, setRangeStart] = useState(() => initialTimelineState.rangeStart);
   const [rangeEnd, setRangeEnd] = useState(() => initialTimelineState.rangeEnd);
+  const [showGlobalRange, setShowGlobalRange] = useState(() => initialTimelineState.showGlobalRange);
+  const [manualGlobalBounds, setManualGlobalBounds] = useState(() => initialTimelineState.manualGlobalBounds);
+  const [marketKlineState, setMarketKlineState] = useState(initialMarketKlineState);
+  const [marketInstruments, setMarketInstruments] = useState(NOTES_MARKET_INDEX_OPTIONS);
+  const [marketCandles, setMarketCandles] = useState([]);
+  const [marketKlineLoading, setMarketKlineLoading] = useState(false);
+  const [marketKlineError, setMarketKlineError] = useState('');
+  const [marketKlineRefreshKey, setMarketKlineRefreshKey] = useState(0);
   const [notes, setNotes] = useState([]);
   const [selectedId, setSelectedId] = useState('');
   const [selectedNote, setSelectedNote] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [draftText, setDraftText] = useState('');
+  const [notesOverview, setNotesOverview] = useState(null);
+  const [notesOverviewLoading, setNotesOverviewLoading] = useState(false);
+  const [notesOverviewError, setNotesOverviewError] = useState('');
+  const [draggingOverviewLabel, setDraggingOverviewLabel] = useState(null);
+  const [overviewLabelDropTarget, setOverviewLabelDropTarget] = useState('');
+  const notesOverviewAutoRequestedRef = useRef(false);
+  const [addingNoteCategoryId, setAddingNoteCategoryId] = useState('');
+  const [categoryNoteDraft, setCategoryNoteDraft] = useState('');
   const [savingNoteId, setSavingNoteId] = useState('');
   const [processingNoteId, setProcessingNoteId] = useState('');
-  const [notesRankMode, setNotesRankMode] = useState('tags');
+  const [noteCompanyRequest, setNoteCompanyRequest] = useState(null);
+  const [savingNoteCompany, setSavingNoteCompany] = useState(false);
+  const [noteCompanyError, setNoteCompanyError] = useState('');
+  const [expandedNoteCompanyIds, setExpandedNoteCompanyIds] = useState([]);
+  const [notesRankMode, setNotesRankMode] = useState('priority');
   const [activeNoteRankFilter, setActiveNoteRankFilter] = useState(null);
   const [notesRankCollapsed, setNotesRankCollapsed] = useState(readNotesRankCollapsed);
-  const [expandedTimelineNoteIds, setExpandedTimelineNoteIds] = useState(() => new Set());
+  const [notesRankWidth, setNotesRankWidth] = useState(readNotesRankWidth);
   const [notesTimelineRowOrder, setNotesTimelineRowOrder] = useState(readNotesTimelineRowOrder);
   const [notesTimelineNoteOrder, setNotesTimelineNoteOrder] = useState(readNotesTimelineNoteOrder);
+  const [notesTimelineCustomCategories, setNotesTimelineCustomCategories] = useState(readNotesTimelineCustomCategories);
+  const [notesTimelineCategoryAssignments, setNotesTimelineCategoryAssignments] = useState(() => (
+    readNotesTimelineObject(NOTES_TIMELINE_CATEGORY_ASSIGNMENTS_STORAGE_KEY)
+  ));
+  const [notesTimelineCollapsedRows, setNotesTimelineCollapsedRows] = useState(() => (
+    readNotesTimelineObject(NOTES_TIMELINE_COLLAPSED_ROWS_STORAGE_KEY)
+  ));
+  const [notesTimelineCategoryLabels, setNotesTimelineCategoryLabels] = useState(() => (
+    readNotesTimelineObject(NOTES_TIMELINE_CATEGORY_LABELS_STORAGE_KEY)
+  ));
+  const [notesTimelineCategoryColors, setNotesTimelineCategoryColors] = useState(() => (
+    readNotesTimelineObject(NOTES_TIMELINE_CATEGORY_COLORS_STORAGE_KEY)
+  ));
+  const [notesTimelineCategoryCurves, setNotesTimelineCategoryCurves] = useState(() => (
+    readNotesTimelineObject(NOTES_TIMELINE_CATEGORY_CURVES_STORAGE_KEY)
+  ));
+  const [notesTimelineCategoryLineStyles, setNotesTimelineCategoryLineStyles] = useState(() => (
+    readNotesTimelineObject(NOTES_TIMELINE_CATEGORY_LINE_STYLES_STORAGE_KEY)
+  ));
+  const [notesTimelineCategoryCurveVisibility, setNotesTimelineCategoryCurveVisibility] = useState(() => (
+    readNotesTimelineObject(NOTES_TIMELINE_CATEGORY_CURVE_VISIBILITY_STORAGE_KEY)
+  ));
+  const [selectedTimelineCategoryId, setSelectedTimelineCategoryId] = useState('');
+  const [notesRiskLevels, setNotesRiskLevels] = useState(() => (
+    readNotesTimelineObject(NOTES_RISK_LEVELS_STORAGE_KEY)
+  ));
+  const [notesRiskRanges, setNotesRiskRanges] = useState(() => (
+    readNotesTimelineObject(NOTES_RISK_RANGES_STORAGE_KEY)
+  ));
   const [draggingTimelineRowId, setDraggingTimelineRowId] = useState('');
   const [timelineRowDropTargetId, setTimelineRowDropTargetId] = useState('');
   const [draggingTimelineNote, setDraggingTimelineNote] = useState(null);
   const [timelineNoteDropTarget, setTimelineNoteDropTarget] = useState(null);
+  const [highlightedTimelineNoteId, setHighlightedTimelineNoteId] = useState('');
+  const [curveLinkedNotes, setCurveLinkedNotes] = useState({ ids: [], tone: '' });
+  const [selectedCustomCurveNode, setSelectedCustomCurveNode] = useState(null);
+  const notesRef = useRef(notes);
+  notesRef.current = notes;
+  const customCurveSaveQueueRef = useRef({});
+  const rawTextSaveTimerRef = useRef(null);
+  const rawTextSaveQueueRef = useRef(Promise.resolve());
+  const latestRawTextRef = useRef({ noteId: '', text: '', dirty: false });
   const notesTimelineBoardRef = useRef(null);
   const notesScrollTrackRef = useRef(null);
+  const riskDateSyncRef = useRef(new Set());
+  const marketKlineForceRefreshRef = useRef(false);
+  const showGlobalRangeRef = useRef(initialTimelineState.showGlobalRange);
   const [notesViewportWidth, setNotesViewportWidth] = useState(980);
+  const [notesScrollControlPosition, setNotesScrollControlPosition] = useState({ left: 0, top: 0, width: 0, visible: false });
+
+  useEffect(() => {
+    const collapseCompanyLists = (event) => {
+      if (event.target.closest?.('.notesTimelineNoteCompanyToggle, .notesTimelineNoteCompanyPopover')) return;
+      setExpandedNoteCompanyIds([]);
+    };
+    document.addEventListener('pointerdown', collapseCompanyLists);
+    return () => document.removeEventListener('pointerdown', collapseCompanyLists);
+  }, []);
+
+  useEffect(() => {
+    const flushLatestRawText = () => {
+      const draft = latestRawTextRef.current;
+      if (!draft.dirty || !draft.noteId) return;
+      fetch(`/api/notes/${encodeURIComponent(draft.noteId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ raw_text: draft.text, ai_status: 'pending' }),
+        keepalive: true,
+      }).catch(() => {});
+    };
+    window.addEventListener('pagehide', flushLatestRawText);
+    return () => {
+      if (rawTextSaveTimerRef.current) window.clearTimeout(rawTextSaveTimerRef.current);
+      flushLatestRawText();
+      window.removeEventListener('pagehide', flushLatestRawText);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!selectedCustomCurveNode) return undefined;
+    const clearCustomCurveNodeSelection = (event) => {
+      if (event.target.closest?.('.notesRiskCustomCurveNodeLayer, .noteDetailGroupCustomCurve')) return;
+      setSelectedCustomCurveNode(null);
+    };
+    document.addEventListener('pointerdown', clearCustomCurveNodeSelection);
+    return () => document.removeEventListener('pointerdown', clearCustomCurveNodeSelection);
+  }, [selectedCustomCurveNode]);
   const notesTimelineSidebarWidth = 190;
-  const monthBounds = useMemo(() => monthRangeForDate(`${month}-01`), [month]);
-  const clampedRangeStart = rangeStart < monthBounds.start || rangeStart > monthBounds.end ? monthBounds.start : rangeStart;
-  const normalizedRangeEnd = rangeEnd < clampedRangeStart ? clampedRangeStart : (rangeEnd > monthBounds.end ? monthBounds.end : rangeEnd);
+  const dataGlobalBounds = useMemo(() => {
+    const noteIds = new Set(notes.map((note) => note.id));
+    const keys = notes.map(noteDateKey).filter(Boolean);
+    notes.forEach((note) => {
+      const eventDate = String(note?.metadata?.event_start_date || '');
+      if (/^\d{4}-\d{2}-\d{2}$/.test(eventDate)) keys.push(eventDate);
+      const eventEndDate = String(note?.metadata?.event_end_date || '');
+      if (/^\d{4}-\d{2}-\d{2}$/.test(eventEndDate)) keys.push(eventEndDate);
+      const cycleDate = String(note?.metadata?.cycle_start_date || '');
+      if (/^\d{4}-\d{2}-\d{2}$/.test(cycleDate)) keys.push(cycleDate);
+      const cycleEndDate = String(note?.metadata?.cycle_end_date || '');
+      if (/^\d{4}-\d{2}-\d{2}$/.test(cycleEndDate)) keys.push(cycleEndDate);
+      Object.values(note?.metadata?.timeline_category_curves || {}).forEach((curve) => {
+        const curveStartDate = String(curve?.start_date || '');
+        const curveEndDate = String(curve?.end_date || '');
+        if (/^\d{4}-\d{2}-\d{2}$/.test(curveStartDate)) keys.push(curveStartDate);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(curveEndDate)) keys.push(curveEndDate);
+      });
+      (note?.metadata?.custom_curve?.points || []).forEach((point) => {
+        const pointDate = String(point?.date || '');
+        if (/^\d{4}-\d{2}-\d{2}$/.test(pointDate)) keys.push(pointDate);
+      });
+    });
+    Object.entries(notesRiskRanges).forEach(([noteId, range]) => {
+      if (!noteIds.has(noteId)) return;
+      if (range?.start) keys.push(range.start);
+      if (range?.end) keys.push(range.end);
+    });
+    if (!keys.length) return monthRangeForDate(new Date());
+    keys.sort();
+    return { start: keys[0], end: keys[keys.length - 1] };
+  }, [notes, notesRiskRanges]);
+  const globalBounds = manualGlobalBounds || dataGlobalBounds;
+  const clampedRangeStart = rangeStart;
+  const normalizedRangeEnd = rangeEnd < clampedRangeStart ? clampedRangeStart : rangeEnd;
+  useEffect(() => {
+    if (!showGlobalRange || !showGlobalRangeRef.current) return;
+    setRangeStart(globalBounds.start);
+    setRangeEnd(globalBounds.end);
+    setMonth(globalBounds.start.slice(0, 7));
+  }, [globalBounds.end, globalBounds.start, showGlobalRange]);
   const days = useMemo(() => buildTimelineDays(clampedRangeStart, normalizedRangeEnd), [clampedRangeStart, normalizedRangeEnd]);
   const visibleDayCount = Math.max(1, days.length);
   const notesAvailableWidth = Math.max(1, notesViewportWidth - notesTimelineSidebarWidth);
@@ -4551,52 +6295,300 @@ function NotesPage({ searchTarget }) {
   const notesTimelineCardOverhang = 460;
   const notesTimelineNoteStep = 38;
   const notesTimelineCollapsedNoteHeight = 32;
-  const notesTimelineExpandedCardWidth = 420;
   const notesTimelineNoteGap = 6;
   const notesTimelineDayFooterHeight = 16;
   const notesTimelineDayGroupGap = 14;
   const notesTimelineTrackWidth = days.length * notesTimelineDayWidth + notesTimelineCardOverhang;
   const notesTimelineGridTemplate = `repeat(${days.length}, ${notesTimelineDayWidth}px)`;
   const notesTimelineLayoutTemplate = `${notesTimelineSidebarWidth}px ${notesTimelineTrackWidth}px`;
-  const timelineExpandedNoteHeight = useCallback((note) => {
-    const raw = noteRawText(note);
-    const charsPerLine = 38;
-    const lineCount = raw.split(/\r?\n/).reduce((total, line) => (
-      total + Math.max(1, Math.ceil(Array.from(line || ' ').length / charsPerLine))
-    ), 0);
-    return Math.max(76, 39 + lineCount * 14 + 16);
-  }, []);
   const notesInRangeAll = useMemo(() => notes.filter((note) => {
-    const key = noteDateKey(note);
-    return key >= clampedRangeStart && key <= normalizedRangeEnd;
-  }), [notes, clampedRangeStart, normalizedRangeEnd]);
-  const notesRankItems = useMemo(() => buildNoteRankItems(notesInRangeAll, notesRankMode), [notesInRangeAll, notesRankMode]);
+    const range = notesRiskRanges[note.id];
+    const timelineRange = noteTimelineRange(note, range);
+    return timelineRange.end >= clampedRangeStart && timelineRange.start <= normalizedRangeEnd;
+  }), [notes, notesRiskRanges, clampedRangeStart, normalizedRangeEnd]);
+  const notesRankItems = useMemo(() => buildNoteRankItems(
+    notesRankMode === 'priority' ? notes : notesInRangeAll,
+    notesRankMode,
+  ), [notes, notesInRangeAll, notesRankMode]);
   const rankedNotes = useMemo(() => (
     activeNoteRankFilter ? notes.filter((note) => noteMatchesRankFilter(note, activeNoteRankFilter)) : notes
   ), [activeNoteRankFilter, notes]);
   const notesInRange = useMemo(() => rankedNotes.filter((note) => {
-    const key = noteDateKey(note);
-    return key >= clampedRangeStart && key <= normalizedRangeEnd;
-  }), [rankedNotes, clampedRangeStart, normalizedRangeEnd]);
+    const range = notesRiskRanges[note.id];
+    const timelineRange = noteTimelineRange(note, range);
+    return timelineRange.end >= clampedRangeStart && timelineRange.start <= normalizedRangeEnd;
+  }), [rankedNotes, notesRiskRanges, clampedRangeStart, normalizedRangeEnd]);
+  const eventNotesInRange = useMemo(() => notes.filter((note) => {
+    const setting = noteEventSetting(note);
+    return setting.enabled && setting.endDate >= clampedRangeStart && setting.startDate <= normalizedRangeEnd;
+  }), [clampedRangeStart, normalizedRangeEnd, notes]);
+  const cycleNotesInRange = useMemo(() => notes.filter((note) => {
+    const cycleStartDate = String(note?.metadata?.cycle_start_date || noteDateKey(note) || '');
+    const cycleEndDate = String(note?.metadata?.cycle_end_date || cycleStartDate);
+    const cycleLevel = Number(note?.metadata?.cycle_level) || 0;
+    return cycleLevel > 0 && cycleEndDate >= clampedRangeStart && cycleStartDate <= normalizedRangeEnd;
+  }), [clampedRangeStart, normalizedRangeEnd, notes]);
+  const marketBoardOptions = useMemo(() => marketInstruments.filter((item) => item.kind !== 'index'), [marketInstruments]);
+
+  useEffect(() => {
+    persistSharedUiPreference(NOTES_MARKET_KLINE_STORAGE_KEY, JSON.stringify(marketKlineState));
+  }, [marketKlineState]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api('/api/market/instruments?limit=1200', { cache: 'no-store' })
+      .then((data) => {
+        if (cancelled) return;
+        const instruments = Array.isArray(data.instruments) ? data.instruments : [];
+        setMarketInstruments(instruments.length ? instruments : NOTES_MARKET_INDEX_OPTIONS);
+      })
+      .catch((err) => {
+        if (!cancelled) setMarketKlineError(err.message);
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    const query = marketKlineState.boardQuery.trim();
+    if (query.length < 2) return undefined;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      api(`/api/market/instruments?q=${encodeURIComponent(query)}&limit=30`, { cache: 'no-store' })
+        .then((data) => {
+          if (cancelled) return;
+          const matches = Array.isArray(data.instruments) ? data.instruments : [];
+          if (matches.length) {
+            setMarketInstruments((current) => Array.from(new Map([...matches, ...current].map((item) => [item.secid, item])).values()));
+          }
+        })
+        .catch(() => {});
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [marketKlineState.boardQuery]);
+
+  useEffect(() => {
+    if (!marketKlineState.visible || !marketKlineState.instrument?.secid) {
+      setMarketCandles([]);
+      return undefined;
+    }
+    let cancelled = false;
+    const forceRefresh = marketKlineForceRefreshRef.current;
+    marketKlineForceRefreshRef.current = false;
+    setMarketKlineLoading(true);
+    setMarketKlineError('');
+    api(`/api/market/kline?secid=${encodeURIComponent(marketKlineState.instrument.secid)}&start=${encodeURIComponent(clampedRangeStart)}&end=${encodeURIComponent(normalizedRangeEnd)}${forceRefresh ? '&refresh=1' : ''}`, { cache: 'no-store' })
+      .then((data) => {
+        if (cancelled) return;
+        const nextCandles = Array.isArray(data.candles) ? data.candles : [];
+        setMarketCandles(nextCandles);
+        if (!nextCandles.length && marketKlineState.instrument.kind !== 'index') {
+          api(`/api/market/instruments?q=${encodeURIComponent(marketKlineState.instrument.name)}&limit=30`, { cache: 'no-store' })
+            .then((searchData) => {
+              if (cancelled) return;
+              const replacement = (Array.isArray(searchData.instruments) ? searchData.instruments : [])
+                .find((item) => item.kind !== 'index' && item.secid !== marketKlineState.instrument.secid);
+              if (!replacement) {
+                setMarketKlineError(`“${marketKlineState.instrument.name}”暂无可用 K线数据`);
+                return;
+              }
+              setMarketKlineState((current) => ({
+                ...current,
+                instrument: { ...replacement, name: current.instrument.name },
+                boards: [
+                  ...(current.boards || []).filter((item) => item.secid !== current.instrument.secid && item.name !== current.instrument.name),
+                  { ...replacement, name: current.instrument.name },
+                ],
+              }));
+            })
+            .catch((searchError) => {
+              if (!cancelled) setMarketKlineError(searchError.message);
+            });
+        }
+        if (data.series?.name) {
+          setMarketKlineState((current) => current.instrument.secid === marketKlineState.instrument.secid
+            ? { ...current, instrument: { ...current.instrument, name: current.instrument.kind === 'index' ? data.series.name : current.instrument.name } }
+            : current);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setMarketCandles([]);
+          setMarketKlineError(err.message);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setMarketKlineLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [clampedRangeStart, marketKlineRefreshKey, marketKlineState.instrument?.secid, marketKlineState.visible, normalizedRangeEnd]);
+
+  useEffect(() => {
+    if (!marketKlineState.visible || !marketKlineState.instrument?.secid) return undefined;
+    const refreshMarketKline = () => setMarketKlineRefreshKey((current) => current + 1);
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === 'visible') refreshMarketKline();
+    };
+    const timer = window.setInterval(refreshMarketKline, 60 * 1000);
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+    };
+  }, [marketKlineState.instrument?.secid, marketKlineState.visible]);
+
+  const refreshNotesAndMarket = () => {
+    marketKlineForceRefreshRef.current = true;
+    setMarketKlineRefreshKey((current) => current + 1);
+    loadNotes();
+  };
+
+  const focusTimelineEventNote = useCallback((note) => {
+    if (!note?.id) return;
+    const noteDate = noteTimelineRange(note).start;
+    const assignedRowId = notesTimelineCategoryAssignments[note.id];
+    const source = String(note.source || 'other').toLowerCase();
+    const sourceRowId = source === 'wechat' || source === 'manual' ? source : 'other';
+    const rowId = assignedRowId || sourceRowId;
+    setActiveNoteRankFilter(null);
+    setSelectedTimelineCategoryId('');
+    setSelectedId(note.id);
+    setHighlightedTimelineNoteId(note.id);
+    setNotesTimelineCollapsedRows((current) => ({ ...current, [rowId]: false }));
+    if (noteDate && (noteDate < clampedRangeStart || noteDate > normalizedRangeEnd)) {
+      const spanDays = Math.max(1, diffDays(clampedRangeStart, normalizedRangeEnd) + 1);
+      showGlobalRangeRef.current = false;
+      setShowGlobalRange(false);
+      setMonth(noteDate.slice(0, 7));
+      setRangeStart(noteDate);
+      setRangeEnd(addDays(noteDate, spanDays - 1));
+    }
+    window.setTimeout(() => {
+      const escapedId = window.CSS?.escape ? window.CSS.escape(note.id) : note.id.replace(/([:#.])/g, '\\$1');
+      const target = notesTimelineBoardRef.current?.querySelector(`[data-note-id="${escapedId}"]`);
+      target?.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
+      target?.focus({ preventScroll: true });
+    }, 120);
+    window.setTimeout(() => {
+      setHighlightedTimelineNoteId((current) => (current === note.id ? '' : current));
+    }, 2200);
+  }, [clampedRangeStart, normalizedRangeEnd, notesTimelineCategoryAssignments]);
+
+  const selectMarketIndex = (secid) => {
+    const instrument = NOTES_MARKET_INDEX_OPTIONS.find((item) => item.secid === secid);
+    if (!instrument) return;
+    setMarketKlineState((current) => ({ ...current, visible: true, instrument, boardQuery: '' }));
+  };
+
+  const changeMarketBoardSearch = (boardQuery) => setMarketKlineState((current) => ({ ...current, boardQuery }));
+
+  const addMarketBoard = async (query) => {
+    const normalizedQuery = String(query || '').trim().toLowerCase();
+    if (!normalizedQuery) return false;
+    const pickInstrument = (items) => items.find((item) => (
+      item.name.toLowerCase() === normalizedQuery || item.secid.toLowerCase() === normalizedQuery
+    )) || items.find((item) => (
+      item.name.toLowerCase().includes(normalizedQuery) || normalizedQuery.includes(item.name.toLowerCase())
+    ));
+    let instrument = pickInstrument(marketBoardOptions);
+    if (!instrument) {
+      try {
+        const data = await api(`/api/market/instruments?q=${encodeURIComponent(normalizedQuery)}&limit=30`, { cache: 'no-store' });
+        const matches = (Array.isArray(data.instruments) ? data.instruments : []).filter((item) => item.kind !== 'index');
+        instrument = pickInstrument(matches) || matches[0];
+        if (matches.length) {
+          setMarketInstruments((current) => Array.from(new Map([...matches, ...current].map((item) => [item.secid, item])).values()));
+        }
+      } catch (err) {
+        setMarketKlineError(err.message);
+        return false;
+      }
+    }
+    if (!instrument) {
+      setMarketKlineError(`没有找到“${query}”对应的可用板块指数`);
+      return false;
+    }
+    setMarketKlineError('');
+    setMarketKlineState((current) => ({
+      ...current,
+      visible: true,
+      instrument,
+      boards: [
+        ...(current.boards || []).filter((item) => item.secid !== instrument.secid && item.name !== instrument.name),
+        instrument,
+      ],
+      boardQuery: '',
+    }));
+    return true;
+  };
+
+  const selectMarketBoard = (secid) => {
+    const instrument = (marketKlineState.boards || []).find((item) => item.secid === secid);
+    if (!instrument) return;
+    setMarketKlineState((current) => ({ ...current, visible: true, instrument, boardQuery: '' }));
+  };
+
+  const removeMarketBoard = (secid) => {
+    setMarketKlineState((current) => {
+      const boards = (current.boards || []).filter((item) => item.secid !== secid);
+      const removingCurrent = current.instrument?.secid === secid;
+      return {
+        ...current,
+        boards,
+        boardQuery: '',
+        instrument: removingCurrent ? NOTES_MARKET_INDEX_OPTIONS[0] : current.instrument,
+      };
+    });
+  };
   const noteRows = useMemo(() => {
     const order = [
       ...notesTimelineRowOrder.filter((id, index) => notesTimelineRowOrder.indexOf(id) === index),
+      ...notesTimelineCustomCategories.map((category) => category.id).filter((id) => !notesTimelineRowOrder.includes(id)),
       ...NOTES_TIMELINE_DEFAULT_ROW_ORDER.filter((id) => !notesTimelineRowOrder.includes(id)),
     ];
-    const rowMap = new Map(order.map((id) => [id, {
-      id,
-      label: noteSourceLabel(id),
-      muted: noteSourceMuted(id),
-      notes: [],
-    }]));
+    const validCategoryIds = new Set(order);
+    const categoryById = new Map(notesTimelineCustomCategories.map((category) => [category.id, category]));
+    const riskCategoryId = order.find((id) => {
+      const label = categoryById.get(id)?.label || notesTimelineCategoryLabels[id] || noteSourceLabel(id);
+      return isRiskNoteCategory(label);
+    }) || '';
+    const rowMap = new Map(order.map((id) => {
+      const customCategory = categoryById.get(id);
+      const label = customCategory?.label || notesTimelineCategoryLabels[id] || noteSourceLabel(id);
+      return [id, {
+        id,
+        label,
+        muted: customCategory?.muted || noteSourceMuted(id),
+        custom: Boolean(customCategory),
+        color: normalizedNoteCategoryColor(id, notesTimelineCategoryColors, label),
+        curveEnabled: Boolean(notesTimelineCategoryCurves[id]),
+        curveVisible: notesTimelineCategoryCurveVisibility[id] !== false,
+        lineStyle: normalizedCurveLineStyle(notesTimelineCategoryLineStyles[id]),
+        notes: [],
+      }];
+    }));
     rankedNotes.forEach((note) => {
       const source = String(note.source || 'other').toLowerCase();
-      const rowId = source === 'wechat' || source === 'manual' ? source : 'other';
+      const sourceRowId = source === 'wechat' || source === 'manual' ? source : 'other';
+      const assignedRowId = notesTimelineCategoryAssignments[note.id];
+      const isWechatRiskInput = source === 'wechat' && /^\s*(?:风险|机会|机遇)/.test(note.raw_text || note.normalized_text || '');
+      const rowId = validCategoryIds.has(assignedRowId)
+        ? assignedRowId
+        : isWechatRiskInput && riskCategoryId
+          ? riskCategoryId
+          : sourceRowId;
       if (!rowMap.has(rowId)) {
+        const label = noteSourceLabel(rowId);
         rowMap.set(rowId, {
           id: rowId,
-          label: noteSourceLabel(rowId),
+          label,
           muted: noteSourceMuted(rowId),
+          color: normalizedNoteCategoryColor(rowId, notesTimelineCategoryColors, label),
+          curveEnabled: Boolean(notesTimelineCategoryCurves[rowId]),
+          curveVisible: notesTimelineCategoryCurveVisibility[rowId] !== false,
+          lineStyle: normalizedCurveLineStyle(notesTimelineCategoryLineStyles[rowId]),
           notes: [],
         });
       }
@@ -4610,11 +6602,14 @@ function NotesPage({ searchTarget }) {
       })
       .map((row) => {
         const visibleNotes = row.notes.filter((note) => {
-          const key = noteDateKey(note);
-          return key >= clampedRangeStart && key <= normalizedRangeEnd;
+          const range = notesRiskRanges[note.id];
+          const timelineRange = noteTimelineRange(note, range);
+          return timelineRange.end >= clampedRangeStart && timelineRange.start <= normalizedRangeEnd;
         });
         const notesByDay = visibleNotes.reduce((grouped, note) => {
-          const key = noteDateKey(note);
+          const range = notesRiskRanges[note.id];
+          const timelineStart = noteTimelineRange(note, range).start;
+          const key = timelineStart < clampedRangeStart ? clampedRangeStart : timelineStart;
           grouped[key] = [...(grouped[key] || []), note];
           return grouped;
         }, {});
@@ -4636,31 +6631,168 @@ function NotesPage({ searchTarget }) {
         const dayFooters = {};
         const noteTops = {};
         let rowStackHeight = 0;
-        days.forEach((day) => {
+        let maxRowStackHeight = 0;
+        days.forEach((day, dayIndex) => {
+          if (dayIndex > 0 && dayIndex % 5 === 0) rowStackHeight = 0;
           const stackNotes = notesByDay[day.key] || [];
           dayOffsets[day.key] = rowStackHeight;
           if (stackNotes.length > 0) {
             let dayStackHeight = 0;
             stackNotes.forEach((note) => {
               noteTops[note.id] = rowStackHeight + dayStackHeight;
-              const noteHeight = expandedTimelineNoteIds.has(note.id) ? timelineExpandedNoteHeight(note) : notesTimelineCollapsedNoteHeight;
-              dayStackHeight += noteHeight + notesTimelineNoteGap;
+              dayStackHeight += notesTimelineCollapsedNoteHeight + notesTimelineNoteGap;
             });
             dayFooters[day.key] = rowStackHeight + dayStackHeight + 1;
             rowStackHeight += dayStackHeight + notesTimelineDayFooterHeight + notesTimelineDayGroupGap;
+            maxRowStackHeight = Math.max(maxRowStackHeight, rowStackHeight);
           }
         });
         return {
           ...row,
+          collapsed: Boolean(notesTimelineCollapsedRows[row.id]),
           visibleNotes,
           notesByDay,
           dayOffsets,
           dayFooters,
           noteTops,
-          rowHeight: Math.max(112, 26 + Math.max(notesTimelineNoteStep, rowStackHeight) + 16),
+          rowHeight: notesTimelineCollapsedRows[row.id]
+            ? 56
+            : Math.max(112, 26 + Math.max(notesTimelineNoteStep, maxRowStackHeight) + 16),
         };
       });
-  }, [clampedRangeStart, days, expandedTimelineNoteIds, normalizedRangeEnd, rankedNotes, notesTimelineCollapsedNoteHeight, notesTimelineDayFooterHeight, notesTimelineDayGroupGap, notesTimelineNoteGap, notesTimelineNoteStep, notesTimelineNoteOrder, notesTimelineRowOrder, timelineExpandedNoteHeight]);
+  }, [clampedRangeStart, days, normalizedRangeEnd, rankedNotes, notesRiskRanges, notesTimelineCategoryAssignments, notesTimelineCategoryColors, notesTimelineCategoryCurves, notesTimelineCategoryCurveVisibility, notesTimelineCategoryLabels, notesTimelineCategoryLineStyles, notesTimelineCollapsedNoteHeight, notesTimelineCollapsedRows, notesTimelineCustomCategories, notesTimelineDayFooterHeight, notesTimelineDayGroupGap, notesTimelineNoteGap, notesTimelineNoteStep, notesTimelineNoteOrder, notesTimelineRowOrder]);
+  const selectedTimelineCategory = useMemo(() => (
+    noteRows.find((row) => row.id === selectedTimelineCategoryId) || null
+  ), [noteRows, selectedTimelineCategoryId]);
+  const riskTimelineCategoryStyle = noteRows.find((row) => isRiskNoteCategory(row.label)) || null;
+  const cycleTimelineCategoryStyle = noteRows.find((row) => isCycleNoteCategory(row.label)) || null;
+  const enabledTimelineCategoryCurves = useMemo(() => (
+    noteRows
+      .filter((row) => row.curveEnabled && row.curveVisible)
+      .map((row) => ({ id: row.id, label: row.label, color: row.color, lineStyle: row.lineStyle, notes: row.notes }))
+  ), [noteRows]);
+  const enabledNoteCustomCurves = useMemo(() => noteRows.flatMap((row) => (
+    row.curveVisible ? row.notes
+      .map((note) => ({
+        note,
+        categoryId: row.id,
+        label: noteTitle(note),
+        ...noteCustomCurve(note, row.color),
+      }))
+      .filter((curve) => curve.enabled)
+      : []
+  )), [noteRows]);
+  const riskCategoryNotes = useMemo(() => {
+    const byId = new Map();
+    noteRows
+      .filter((row) => isRiskNoteCategory(row.label))
+      .forEach((row) => row.visibleNotes.forEach((note) => byId.set(note.id, note)));
+    return Array.from(byId.values());
+  }, [noteRows]);
+  const visibleRiskCategoryNotes = useMemo(() => {
+    const visibleIds = new Set(noteRows
+      .filter((row) => row.curveVisible && isRiskNoteCategory(row.label))
+      .flatMap((row) => row.visibleNotes.map((note) => note.id)));
+    return riskCategoryNotes.filter((note) => visibleIds.has(note.id));
+  }, [noteRows, riskCategoryNotes]);
+  const visibleEventNotesInRange = useMemo(() => {
+    const visibleIds = new Set(noteRows
+      .filter((row) => row.curveVisible)
+      .flatMap((row) => row.notes.map((note) => note.id)));
+    return eventNotesInRange.filter((note) => visibleIds.has(note.id));
+  }, [eventNotesInRange, noteRows]);
+  const visibleCycleNotesInRange = useMemo(() => {
+    const visibleIds = new Set(noteRows
+      .filter((row) => row.curveVisible && isCycleNoteCategory(row.label))
+      .flatMap((row) => row.notes.map((note) => note.id)));
+    return cycleNotesInRange.filter((note) => visibleIds.has(note.id));
+  }, [cycleNotesInRange, noteRows]);
+  const riskPeakDates = useMemo(() => {
+    const peakData = days.map((day) => {
+      let risk = 0;
+      let opportunity = 0;
+      visibleRiskCategoryNotes.forEach((note) => {
+        const range = notesRiskRanges[note.id];
+        const start = range?.start || noteDateKey(note);
+        const end = range?.end || start;
+        if (day.key < start || day.key > end) return;
+        const level = noteRiskLevel(note.id, notesRiskLevels);
+        if (level > 0) risk += level;
+        if (level < 0) opportunity += Math.abs(level);
+      });
+      return { date: day.key, risk, opportunity };
+    });
+    return {
+      risk: collectChartPeakSignals(peakData, 'risk').flatMap((peak) => (
+        peakData.slice(peak.startIndex, peak.endIndex + 1).map((day) => day.date)
+      )),
+      opportunity: collectChartPeakSignals(peakData, 'opportunity').flatMap((peak) => (
+        peakData.slice(peak.startIndex, peak.endIndex + 1).map((day) => day.date)
+      )),
+    };
+  }, [days, notesRiskLevels, notesRiskRanges, visibleRiskCategoryNotes]);
+
+  useEffect(() => {
+    setNotesRiskLevels((current) => {
+      let changed = false;
+      const next = { ...current };
+      riskCategoryNotes.forEach((note) => {
+        if (noteRiskLevel(note.id, current) !== 0) return;
+        const inferred = riskLevelFromNoteText(note.raw_text || note.normalized_text || note.title || note.summary || '');
+        if (!inferred) return;
+        next[note.id] = inferred;
+        changed = true;
+      });
+      return changed ? next : current;
+    });
+  }, [riskCategoryNotes]);
+
+  useEffect(() => {
+    riskCategoryNotes.forEach((note) => {
+      if (!note?.id) return;
+      const savedRange = notesRiskRanges[note.id];
+      if (riskDateSyncRef.current.has(note.id)) return;
+      const recordedAt = noteRecordedAtDate(note);
+      const titleRange = noteDateRangeHintFromText(note.title || '', recordedAt);
+      const contentRange = noteDateRangeHintFromText(note.raw_text || note.normalized_text || note.summary || '', recordedAt);
+      if (savedRange?.start && savedRange?.end && !titleRange && !contentRange) {
+        riskDateSyncRef.current.add(note.id);
+        return;
+      }
+      const inferredRange = titleRange || contentRange;
+      if (!inferredRange) return;
+      if (savedRange?.start === inferredRange.start && savedRange?.end === inferredRange.end) {
+        riskDateSyncRef.current.add(note.id);
+        return;
+      }
+      const inferredDate = inferredRange.start;
+      setNotesRiskRanges((current) => {
+        const saved = current[note.id];
+        if (saved?.start === inferredRange.start && saved?.end === inferredRange.end) return current;
+        return { ...current, [note.id]: inferredRange };
+      });
+      if (inferredDate === noteDateKey(note)) {
+        riskDateSyncRef.current.add(note.id);
+        return;
+      }
+      riskDateSyncRef.current.add(note.id);
+      fetch(`/api/notes/${encodeURIComponent(note.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note_date: inferredDate }),
+      })
+        .then(async (response) => {
+          const updatedNote = await response.json();
+          if (!response.ok) throw new Error(updatedNote.error || response.statusText);
+          setNotes((current) => current.map((item) => (item.id === updatedNote.id ? updatedNote : item)));
+          setSelectedNote((current) => (current?.id === updatedNote.id ? updatedNote : current));
+        })
+        .catch((err) => {
+          riskDateSyncRef.current.delete(note.id);
+          setError(err.message);
+        });
+    });
+  }, [notesRiskRanges, riskCategoryNotes]);
   const noteStats = useMemo(() => ({
     total: notes.length,
     rangeTotal: notesInRange.length,
@@ -4679,12 +6811,196 @@ function NotesPage({ searchTarget }) {
   }, [notesRankCollapsed]);
 
   useEffect(() => {
+    window.localStorage.setItem(NOTES_RANK_WIDTH_STORAGE_KEY, String(notesRankWidth));
+  }, [notesRankWidth]);
+
+  const startNotesRankResize = (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const startX = event.clientX;
+    const startWidth = notesRankWidth;
+    const onPointerMove = (moveEvent) => {
+      setNotesRankWidth(Math.max(180, Math.min(420, startWidth + moveEvent.clientX - startX)));
+    };
+    const onPointerUp = () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+  };
+
+  useEffect(() => {
     window.localStorage.setItem(NOTES_TIMELINE_NOTE_ORDER_STORAGE_KEY, JSON.stringify(notesTimelineNoteOrder));
   }, [notesTimelineNoteOrder]);
 
   useEffect(() => {
     window.localStorage.setItem(NOTES_TIMELINE_ROW_ORDER_STORAGE_KEY, JSON.stringify(notesTimelineRowOrder));
   }, [notesTimelineRowOrder]);
+
+  useEffect(() => {
+    window.localStorage.setItem(NOTES_TIMELINE_CUSTOM_CATEGORIES_STORAGE_KEY, JSON.stringify(notesTimelineCustomCategories));
+  }, [notesTimelineCustomCategories]);
+
+  useEffect(() => {
+    window.localStorage.setItem(NOTES_TIMELINE_CATEGORY_ASSIGNMENTS_STORAGE_KEY, JSON.stringify(notesTimelineCategoryAssignments));
+  }, [notesTimelineCategoryAssignments]);
+
+  useEffect(() => {
+    window.localStorage.setItem(NOTES_TIMELINE_COLLAPSED_ROWS_STORAGE_KEY, JSON.stringify(notesTimelineCollapsedRows));
+  }, [notesTimelineCollapsedRows]);
+
+  useEffect(() => {
+    window.localStorage.setItem(NOTES_TIMELINE_CATEGORY_LABELS_STORAGE_KEY, JSON.stringify(notesTimelineCategoryLabels));
+  }, [notesTimelineCategoryLabels]);
+
+  useEffect(() => {
+    window.localStorage.setItem(NOTES_TIMELINE_CATEGORY_COLORS_STORAGE_KEY, JSON.stringify(notesTimelineCategoryColors));
+  }, [notesTimelineCategoryColors]);
+
+  useEffect(() => {
+    window.localStorage.setItem(NOTES_TIMELINE_CATEGORY_CURVES_STORAGE_KEY, JSON.stringify(notesTimelineCategoryCurves));
+  }, [notesTimelineCategoryCurves]);
+
+  useEffect(() => {
+    window.localStorage.setItem(NOTES_TIMELINE_CATEGORY_LINE_STYLES_STORAGE_KEY, JSON.stringify(notesTimelineCategoryLineStyles));
+  }, [notesTimelineCategoryLineStyles]);
+
+  useEffect(() => {
+    window.localStorage.setItem(NOTES_TIMELINE_CATEGORY_CURVE_VISIBILITY_STORAGE_KEY, JSON.stringify(notesTimelineCategoryCurveVisibility));
+  }, [notesTimelineCategoryCurveVisibility]);
+
+  useEffect(() => {
+    window.localStorage.setItem(NOTES_RISK_LEVELS_STORAGE_KEY, JSON.stringify(notesRiskLevels));
+  }, [notesRiskLevels]);
+
+  useEffect(() => {
+    window.localStorage.setItem(NOTES_RISK_RANGES_STORAGE_KEY, JSON.stringify(notesRiskRanges));
+  }, [notesRiskRanges]);
+
+  const changeNoteRiskLevel = (noteId, value) => {
+    const level = Math.max(-3, Math.min(3, Number(value) || 0));
+    setNotesRiskLevels((current) => ({ ...current, [noteId]: level }));
+  };
+
+  const patchNoteEvent = (note, eventPatch = {}) => {
+    if (!note?.id) return;
+    const currentSetting = noteEventSetting(note);
+    const eventEnabled = eventPatch.event_enabled !== false;
+    const eventStartDate = String(eventPatch.event_start_date || currentSetting.startDate || noteDateKey(note) || todayLocalDate());
+    const requestedEndDate = String(eventPatch.event_end_date || currentSetting.endDate || eventStartDate);
+    const eventEndDate = requestedEndDate >= eventStartDate ? requestedEndDate : eventStartDate;
+    const requestedImportance = Object.prototype.hasOwnProperty.call(eventPatch, 'event_importance')
+      ? Number(eventPatch.event_importance)
+      : currentSetting.importance;
+    const eventImportance = eventEnabled ? Math.max(0, Math.min(3, Number.isFinite(requestedImportance) ? requestedImportance : 0)) : 0;
+    const metadataPatch = {
+      event_enabled: eventEnabled,
+      event_start_date: eventStartDate,
+      event_end_date: eventEndDate,
+      event_importance: eventImportance,
+    };
+    const metadata = {
+      ...(note.metadata || {}),
+      ...metadataPatch,
+    };
+    setNotes((current) => current.map((item) => (item.id === note.id ? { ...item, metadata } : item)));
+    setSelectedNote((current) => (current?.id === note.id ? { ...current, metadata } : current));
+    setSavingNoteId(note.id);
+    fetch(`/api/notes/${encodeURIComponent(note.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ metadata: metadataPatch }),
+    })
+      .then(async (response) => {
+        const updatedNote = await response.json();
+        if (!response.ok) throw new Error(updatedNote.error || response.statusText);
+        setNotes((current) => current.map((item) => (item.id === updatedNote.id ? updatedNote : item)));
+        setSelectedNote((current) => (current?.id === updatedNote.id ? updatedNote : current));
+      })
+      .catch((err) => setError(err.message))
+      .finally(() => setSavingNoteId((current) => (current === note.id ? '' : current)));
+  };
+
+  const addNoteEvent = (note) => patchNoteEvent(note, { event_enabled: true });
+  const removeNoteEvent = (note) => patchNoteEvent(note, { event_enabled: false, event_importance: 0 });
+  const changeNoteEventImportance = (note, value) => patchNoteEvent(note, {
+    event_enabled: true,
+    event_importance: Math.max(0, Math.min(3, Number(value) || 0)),
+  });
+
+  const addNotesTimelineCategory = () => {
+    const label = window.prompt('新增笔记分类', '')?.trim();
+    if (!label) return;
+    const id = `custom-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+    setNotesTimelineCustomCategories((current) => [...current, { id, label, muted: '自定义分类' }]);
+    setNotesTimelineRowOrder((current) => [...current.filter((item) => item !== id), id]);
+  };
+
+  const renameNotesTimelineCategory = (row, nextLabel) => {
+    const label = String(nextLabel || '').trim();
+    if (!label || label === row.label) return;
+    if (row.custom) {
+      setNotesTimelineCustomCategories((current) => current.map((item) => (
+        item.id === row.id ? { ...item, label } : item
+      )));
+      return;
+    }
+    setNotesTimelineCategoryLabels((current) => ({ ...current, [row.id]: label }));
+  };
+
+  const deleteNotesTimelineCategory = (event, row) => {
+    event.stopPropagation();
+    if (!row.custom || !window.confirm(`删除分类「${row.label}」？其中的笔记将回到来源分类。`)) return;
+    setNotesTimelineCustomCategories((current) => current.filter((item) => item.id !== row.id));
+    setNotesTimelineRowOrder((current) => current.filter((id) => id !== row.id));
+    setNotesTimelineCategoryAssignments((current) => Object.fromEntries(
+      Object.entries(current).filter(([, categoryId]) => categoryId !== row.id),
+    ));
+    setNotesTimelineCollapsedRows((current) => {
+      const next = { ...current };
+      delete next[row.id];
+      return next;
+    });
+    setNotesTimelineCategoryColors((current) => {
+      const next = { ...current };
+      delete next[row.id];
+      return next;
+    });
+    setNotesTimelineCategoryCurves((current) => {
+      const next = { ...current };
+      delete next[row.id];
+      return next;
+    });
+    setNotesTimelineCategoryLineStyles((current) => {
+      const next = { ...current };
+      delete next[row.id];
+      return next;
+    });
+    setNotesTimelineCategoryCurveVisibility((current) => {
+      const next = { ...current };
+      delete next[row.id];
+      return next;
+    });
+    setSelectedTimelineCategoryId((current) => (current === row.id ? '' : current));
+  };
+
+  const toggleNotesTimelineRow = (rowId) => {
+    setNotesTimelineCollapsedRows((current) => ({ ...current, [rowId]: !current[rowId] }));
+  };
+
+  const assignNoteToTimelineRow = (noteId, row) => {
+    if (!noteId) return;
+    setNotesTimelineCategoryAssignments((current) => {
+      const next = { ...current };
+      const note = notes.find((item) => item.id === noteId);
+      const source = String(note?.source || 'other').toLowerCase();
+      const sourceRowId = source === 'wechat' || source === 'manual' ? source : 'other';
+      if (row.id === sourceRowId) delete next[noteId];
+      else next[noteId] = row.id;
+      return next;
+    });
+  };
 
   const reorderTimelineRow = useCallback((visibleRowIds, draggedId, targetId) => {
     if (!draggedId || !targetId || draggedId === targetId) return;
@@ -4716,73 +7032,165 @@ function NotesPage({ searchTarget }) {
     });
   }, []);
 
-  const monthDayCount = Math.max(1, diffDays(monthBounds.start, monthBounds.end) + 1);
-  const selectedStartIndex = Math.max(0, Math.min(monthDayCount - 1, diffDays(monthBounds.start, clampedRangeStart)));
-  const selectedEndIndex = Math.max(selectedStartIndex, Math.min(monthDayCount - 1, diffDays(monthBounds.start, normalizedRangeEnd)));
+  const moveTimelineNoteToDate = (note, targetDate) => {
+    const previousDate = noteDateKey(note);
+    if (!note?.id || !targetDate || !previousDate || targetDate === previousDate) return;
+    const offsetDays = diffDays(previousDate, targetDate);
+    const shiftDate = (value, fallback = '') => {
+      const date = String(value || fallback || '');
+      return /^\d{4}-\d{2}-\d{2}$/.test(date) ? addDays(date, offsetDays) : '';
+    };
+    const metadataPatch = {};
+    const eventImportance = Number(note.metadata?.event_importance) || 0;
+    if (eventImportance > 0 || note.metadata?.event_start_date || note.metadata?.event_end_date) {
+      const eventStart = note.metadata?.event_start_date || previousDate;
+      const eventEnd = note.metadata?.event_end_date || eventStart;
+      metadataPatch.event_start_date = shiftDate(eventStart);
+      metadataPatch.event_end_date = shiftDate(eventEnd);
+    }
+    const cycleLevel = Number(note.metadata?.cycle_level) || 0;
+    if (cycleLevel > 0 || note.metadata?.cycle_start_date || note.metadata?.cycle_end_date) {
+      const cycleStart = note.metadata?.cycle_start_date || previousDate;
+      const cycleEnd = note.metadata?.cycle_end_date || cycleStart;
+      metadataPatch.cycle_start_date = shiftDate(cycleStart);
+      metadataPatch.cycle_end_date = shiftDate(cycleEnd);
+    }
+    const nextMetadata = { ...(note.metadata || {}), ...metadataPatch };
+    const optimisticNote = { ...note, note_date: targetDate, metadata: nextMetadata };
+    setNotes((current) => current.map((item) => (item.id === note.id ? optimisticNote : item)));
+    setSelectedNote((current) => (current?.id === note.id ? { ...current, note_date: targetDate, metadata: { ...(current.metadata || {}), ...metadataPatch } } : current));
+    const riskRange = notesRiskRanges[note.id];
+    if (riskRange?.start || riskRange?.end) {
+      const start = riskRange.start || previousDate;
+      const end = riskRange.end || start;
+      setNotesRiskRanges((current) => ({
+        ...current,
+        [note.id]: { start: shiftDate(start), end: shiftDate(end) },
+      }));
+      riskDateSyncRef.current.add(note.id);
+    }
+    const patch = { note_date: targetDate };
+    if (Object.keys(metadataPatch).length) patch.metadata = metadataPatch;
+    fetch(`/api/notes/${encodeURIComponent(note.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    })
+      .then(async (response) => {
+        const updatedNote = await response.json();
+        if (!response.ok) throw new Error(updatedNote.error || response.statusText);
+        setNotes((current) => current.map((item) => (item.id === updatedNote.id ? updatedNote : item)));
+        setSelectedNote((current) => (current?.id === updatedNote.id ? updatedNote : current));
+      })
+      .catch((err) => {
+        setError(err.message);
+        loadNotes();
+      });
+  };
+
+  const globalDayCount = Math.max(1, diffDays(globalBounds.start, globalBounds.end) + 1);
+  const selectedStartIndex = Math.max(0, Math.min(globalDayCount - 1, diffDays(globalBounds.start, clampedRangeStart)));
+  const selectedEndIndex = Math.max(selectedStartIndex, Math.min(globalDayCount - 1, diffDays(globalBounds.start, normalizedRangeEnd)));
   const selectedSpanDays = selectedEndIndex - selectedStartIndex + 1;
   const notesScrollThumb = {
-    left: (selectedStartIndex / monthDayCount) * 100,
-    width: (selectedSpanDays / monthDayCount) * 100,
+    left: (selectedStartIndex / globalDayCount) * 100,
+    width: (selectedSpanDays / globalDayCount) * 100,
   };
 
   const changeNotesRangeStart = (value) => {
-    const next = normalizeTimelineDate(value, monthBounds.start.slice(0, 4));
+    const next = normalizeTimelineDate(value, globalBounds.start.slice(0, 4));
     if (!next) return;
-    const clamped = next < monthBounds.start ? monthBounds.start : (next > monthBounds.end ? monthBounds.end : next);
-    setRangeStart(clamped);
-    if (normalizedRangeEnd < clamped) setRangeEnd(clamped);
+    showGlobalRangeRef.current = false;
+    setShowGlobalRange(false);
+    setManualGlobalBounds({
+      start: next,
+      end: normalizedRangeEnd < next ? next : normalizedRangeEnd,
+    });
+    setRangeStart(next);
+    if (normalizedRangeEnd < next) setRangeEnd(next);
   };
 
   const changeNotesRangeEnd = (value) => {
-    const next = normalizeTimelineDate(value, monthBounds.end.slice(0, 4));
+    const next = normalizeTimelineDate(value, globalBounds.end.slice(0, 4));
     if (!next) return;
-    const clamped = next < monthBounds.start ? monthBounds.start : (next > monthBounds.end ? monthBounds.end : next);
-    setRangeEnd(clamped < clampedRangeStart ? clampedRangeStart : clamped);
+    showGlobalRangeRef.current = false;
+    setShowGlobalRange(false);
+    setManualGlobalBounds({
+      start: next < clampedRangeStart ? next : clampedRangeStart,
+      end: next,
+    });
+    setRangeEnd(next < clampedRangeStart ? clampedRangeStart : next);
   };
 
   const shiftNotesRange = (direction) => {
-    const nextMonth = shiftMonth(month, direction);
-    const range = monthRangeForDate(`${nextMonth}-01`);
-    setMonth(nextMonth);
-    setRangeStart(range.start);
-    setRangeEnd(range.end);
+    const span = Math.max(1, diffDays(clampedRangeStart, normalizedRangeEnd) + 1);
+    showGlobalRangeRef.current = false;
+    setShowGlobalRange(false);
+    setRangeStart(addDays(clampedRangeStart, direction * span));
+    setRangeEnd(addDays(normalizedRangeEnd, direction * span));
   };
 
-  const jumpNotesToCurrentMonth = () => {
-    const range = monthRangeForDate(new Date());
-    setMonth(range.start.slice(0, 7));
-    setRangeStart(range.start);
-    setRangeEnd(range.end);
+  const showAllNotesTimeline = () => {
+    setManualGlobalBounds(null);
+    showGlobalRangeRef.current = true;
+    setShowGlobalRange(true);
+    setRangeStart(dataGlobalBounds.start);
+    setRangeEnd(dataGlobalBounds.end);
   };
 
-  const updateNotesScrollThumb = useCallback(() => {}, []);
+  const updateNotesScrollThumb = useCallback(() => {
+    const board = notesTimelineBoardRef.current;
+    if (!board || typeof window === 'undefined') return;
+    const rect = board.getBoundingClientRect();
+    const height = 18;
+    const visible = rect.bottom > 0 && rect.top < window.innerHeight;
+    const top = Math.max(rect.top, Math.min(window.innerHeight - height, rect.bottom - height));
+    const next = {
+      left: rect.left,
+      top,
+      width: rect.width,
+      visible,
+    };
+    setNotesScrollControlPosition((current) => (
+      current.left === next.left
+      && current.top === next.top
+      && current.width === next.width
+      && current.visible === next.visible
+        ? current
+        : next
+    ));
+  }, []);
 
   const setNotesRangeFromPointer = useCallback((clientX, mode, dragState = null) => {
     const track = notesScrollTrackRef.current;
     if (!track) return;
     const rect = track.getBoundingClientRect();
-    const pointerIndex = Math.max(0, Math.min(monthDayCount - 1, Math.round(((clientX - rect.left) / Math.max(1, rect.width)) * monthDayCount)));
+    showGlobalRangeRef.current = false;
+    setShowGlobalRange(false);
+    const pointerIndex = Math.max(0, Math.min(globalDayCount - 1, Math.round(((clientX - rect.left) / Math.max(1, rect.width)) * globalDayCount)));
     if (mode === 'resize-left') {
       const nextStart = Math.min(pointerIndex, selectedEndIndex);
-      setRangeStart(addDays(monthBounds.start, nextStart));
+      setRangeStart(addDays(globalBounds.start, nextStart));
       return;
     }
     if (mode === 'resize-right') {
       const nextEnd = Math.max(pointerIndex, selectedStartIndex);
-      setRangeEnd(addDays(monthBounds.start, nextEnd));
+      setRangeEnd(addDays(globalBounds.start, nextEnd));
       return;
     }
     const startIndex = dragState?.startIndex ?? selectedStartIndex;
     const span = dragState?.span ?? selectedSpanDays;
     const grabOffsetDays = dragState?.grabOffsetDays ?? Math.floor(span / 2);
-    const nextStart = Math.max(0, Math.min(monthDayCount - span, pointerIndex - grabOffsetDays));
-    setRangeStart(addDays(monthBounds.start, nextStart));
-    setRangeEnd(addDays(monthBounds.start, nextStart + span - 1));
-  }, [monthBounds.start, monthDayCount, selectedEndIndex, selectedSpanDays, selectedStartIndex]);
+    const nextStart = Math.max(0, Math.min(globalDayCount - span, pointerIndex - grabOffsetDays));
+    setRangeStart(addDays(globalBounds.start, nextStart));
+    setRangeEnd(addDays(globalBounds.start, nextStart + span - 1));
+  }, [globalBounds.start, globalDayCount, selectedEndIndex, selectedSpanDays, selectedStartIndex]);
 
   const startNotesScrollTrackDrag = (event) => {
     if (event.target !== event.currentTarget) return;
     event.preventDefault();
+    showGlobalRangeRef.current = false;
+    setShowGlobalRange(false);
     event.currentTarget?.setPointerCapture?.(event.pointerId);
     const dragState = { span: selectedSpanDays, grabOffsetDays: Math.floor(selectedSpanDays / 2), startIndex: selectedStartIndex };
     setNotesRangeFromPointer(event.clientX, 'move', dragState);
@@ -4798,11 +7206,13 @@ function NotesPage({ searchTarget }) {
   const startNotesScrollThumbDrag = (event) => {
     event.preventDefault();
     event.stopPropagation();
+    showGlobalRangeRef.current = false;
+    setShowGlobalRange(false);
     event.currentTarget?.setPointerCapture?.(event.pointerId);
     const track = notesScrollTrackRef.current;
     if (!track) return;
     const rect = track.getBoundingClientRect();
-    const pointerIndex = Math.max(0, Math.min(monthDayCount - 1, Math.round(((event.clientX - rect.left) / Math.max(1, rect.width)) * monthDayCount)));
+    const pointerIndex = Math.max(0, Math.min(globalDayCount - 1, Math.round(((event.clientX - rect.left) / Math.max(1, rect.width)) * globalDayCount)));
     const dragState = {
       span: selectedSpanDays,
       grabOffsetDays: Math.max(0, Math.min(selectedSpanDays - 1, pointerIndex - selectedStartIndex)),
@@ -4822,6 +7232,8 @@ function NotesPage({ searchTarget }) {
   const startNotesRangeHandleDrag = (event, mode) => {
     event.preventDefault();
     event.stopPropagation();
+    showGlobalRangeRef.current = false;
+    setShowGlobalRange(false);
     const onPointerMove = (moveEvent) => {
       setNotesRangeFromPointer(moveEvent.clientX, mode);
     };
@@ -4839,20 +7251,19 @@ function NotesPage({ searchTarget }) {
       setLoading(true);
       setError('');
     }
-    return api(`/api/notes?start=${encodeURIComponent(monthBounds.start)}&end=${encodeURIComponent(monthBounds.end)}&limit=500`, { cache: 'no-store' })
+    return api('/api/notes?limit=500&view=summary', { cache: 'no-store' })
       .then((data) => {
         const nextNotes = data.notes || [];
         setNotes(nextNotes);
         setSelectedId((currentId) => (
           currentId && nextNotes.some((note) => {
-            const key = noteDateKey(note);
-            return note.id === currentId && key >= clampedRangeStart && key <= normalizedRangeEnd;
+            const timelineRange = noteTimelineRange(note);
+            return note.id === currentId
+              && timelineRange.end >= clampedRangeStart
+              && timelineRange.start <= normalizedRangeEnd;
           })
             ? currentId
-            : nextNotes.find((note) => {
-                const key = noteDateKey(note);
-                return key >= clampedRangeStart && key <= normalizedRangeEnd;
-              })?.id || ''
+            : ''
         ));
       })
       .catch((err) => {
@@ -4861,19 +7272,88 @@ function NotesPage({ searchTarget }) {
       .finally(() => {
         if (!silent) setLoading(false);
       });
-  }, [clampedRangeStart, monthBounds.end, monthBounds.start, normalizedRangeEnd]);
+  }, [clampedRangeStart, normalizedRangeEnd]);
 
   useEffect(() => {
     loadNotes();
   }, [loadNotes]);
+
+  const analyzeNotesOverview = useCallback(() => {
+    setNotesOverviewLoading(true);
+    setNotesOverviewError('');
+    return apiPost('/api/notes/analyze-overview', {})
+      .then(setNotesOverview)
+      .catch((err) => setNotesOverviewError(err.message || 'DeepSeek 整体分析失败'))
+      .finally(() => setNotesOverviewLoading(false));
+  }, []);
+
+  const moveOverviewLabel = (label, sourceCategory, targetCategory) => {
+    if (!label || !sourceCategory || !targetCategory || sourceCategory === targetCategory) return;
+    setNotesOverviewError('');
+    setNotesOverview((current) => {
+      if (!current?.analysis?.categories) return current;
+      return {
+        ...current,
+        analysis: {
+          ...current.analysis,
+          categories: current.analysis.categories.map((category) => {
+            if (category.name === sourceCategory) {
+              return {
+                ...category,
+                count: Math.max(0, (Number(category.count) || 0) - 1),
+                representative_notes: (category.representative_notes || []).filter((item) => item !== label),
+              };
+            }
+            if (category.name === targetCategory) {
+              return {
+                ...category,
+                count: (Number(category.count) || 0) + 1,
+                representative_notes: [...new Set([...(category.representative_notes || []), label])],
+              };
+            }
+            return category;
+          }),
+        },
+      };
+    });
+    api('/api/notes/overview', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label, source_category: sourceCategory, target_category: targetCategory }),
+    })
+      .then(setNotesOverview)
+      .catch((err) => {
+        setNotesOverviewError(err.message || '移动分类标签失败');
+        api('/api/notes/overview', { cache: 'no-store' }).then(setNotesOverview).catch(() => {});
+      });
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    api('/api/notes/overview', { cache: 'no-store' })
+      .then((data) => {
+        if (cancelled) return;
+        setNotesOverview(data);
+        if (!data?.analysis && data?.note_count > 0 && !notesOverviewAutoRequestedRef.current) {
+          notesOverviewAutoRequestedRef.current = true;
+          analyzeNotesOverview();
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) setNotesOverviewError(err.message || '读取笔记分析失败');
+      });
+    return () => { cancelled = true; };
+  }, [analyzeNotesOverview]);
 
   useEffect(() => {
     window.localStorage.setItem(NOTES_TIMELINE_STATE_STORAGE_KEY, JSON.stringify({
       month,
       rangeStart: clampedRangeStart,
       rangeEnd: normalizedRangeEnd,
+      showGlobalRange,
+      manualGlobalBounds,
     }));
-  }, [clampedRangeStart, month, normalizedRangeEnd]);
+  }, [clampedRangeStart, manualGlobalBounds, month, normalizedRangeEnd, showGlobalRange]);
 
   useEffect(() => {
     const frame = window.requestAnimationFrame(updateNotesScrollThumb);
@@ -4884,15 +7364,17 @@ function NotesPage({ searchTarget }) {
     updateNotesViewportWidth();
     window.addEventListener('resize', updateNotesScrollThumb);
     window.addEventListener('resize', updateNotesViewportWidth);
+    window.addEventListener('scroll', updateNotesScrollThumb, true);
     return () => {
       window.cancelAnimationFrame(frame);
       window.removeEventListener('resize', updateNotesScrollThumb);
       window.removeEventListener('resize', updateNotesViewportWidth);
+      window.removeEventListener('scroll', updateNotesScrollThumb, true);
     };
   }, [notes, clampedRangeStart, normalizedRangeEnd, updateNotesScrollThumb, notesViewportWidth]);
 
   useEffect(() => {
-    const refreshMs = 5000;
+    const refreshMs = 30000;
     const timer = window.setInterval(() => {
       loadNotes({ silent: true });
     }, refreshMs);
@@ -4919,7 +7401,7 @@ function NotesPage({ searchTarget }) {
       .catch(() => {
         setSelectedNote(notes.find((note) => note.id === selectedId) || null);
       });
-  }, [selectedId, notes]);
+  }, [selectedId]);
 
   useEffect(() => {
     const note = searchTarget?.note;
@@ -4929,28 +7411,96 @@ function NotesPage({ searchTarget }) {
     setNotes((current) => [note, ...current.filter((item) => item.id !== note.id)]);
     setSelectedNote(note);
     setSelectedId(note.id);
+    setSelectedTimelineCategoryId('');
+    showGlobalRangeRef.current = false;
+    setShowGlobalRange(false);
     setMonth(nextRange.start.slice(0, 7));
     setRangeStart(nextRange.start);
     setRangeEnd(nextRange.end);
   }, [searchTarget]);
 
-  const addManualNote = (event) => {
+  const beginAddCategoryNote = (event, row) => {
+    event.stopPropagation();
+    setSelectedTimelineCategoryId(row.id);
+    setAddingNoteCategoryId(row.id);
+    setCategoryNoteDraft('');
+    setNotesTimelineCollapsedRows((current) => ({ ...current, [row.id]: false }));
+  };
+
+  const analyzeRiskNoteWithDeepSeek = (note, rawText) => {
+    const recordedAt = noteRecordedAtDate(note);
+    apiPost('/api/notes/analyze-risk', {
+      text: rawText,
+      current_date: dateKey(recordedAt),
+    })
+      .then((analysis) => {
+        let start = String(analysis?.start || '').slice(0, 10);
+        let end = String(analysis?.end || start).slice(0, 10);
+        if (/(下周|下星期)\s*[1-7一二三四五六日天]/.test(rawText)) {
+          const exactRange = noteDateRangeHintFromText(rawText, recordedAt);
+          if (exactRange) {
+            start = exactRange.start;
+            end = exactRange.end;
+          }
+        }
+        const coefficient = Math.max(-3, Math.min(3, Number(analysis?.coefficient) || 0));
+        if (start && end) {
+          setNotesRiskRanges((current) => ({ ...current, [note.id]: { start, end } }));
+        }
+        if (coefficient !== 0) {
+          setNotesRiskLevels((current) => ({ ...current, [note.id]: coefficient }));
+        }
+        if (!start || start === noteDateKey(note)) return;
+        return fetch(`/api/notes/${encodeURIComponent(note.id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ note_date: start }),
+        })
+          .then(async (response) => {
+            const updatedNote = await response.json();
+            if (!response.ok) throw new Error(updatedNote.error || response.statusText);
+            setNotes((current) => current.map((item) => (item.id === updatedNote.id ? updatedNote : item)));
+            setSelectedNote((current) => (current?.id === updatedNote.id ? updatedNote : current));
+          });
+      })
+      .catch((err) => setError(`风险时间智能解析失败，已使用本地规则：${err.message}`));
+  };
+
+  const addCategoryNote = (event, row) => {
     event.preventDefault();
-    const rawText = draftText.trim();
+    event.stopPropagation();
+    const rawText = categoryNoteDraft.trim();
     if (!rawText) return;
+    const isRiskCategory = isRiskNoteCategory(row.label);
+    const inferredRiskLevel = isRiskCategory ? riskLevelFromNoteText(rawText) : 0;
+    const inferredRiskRange = isRiskCategory ? noteDateRangeHintFromText(rawText) : null;
+    const inferredNoteDate = inferredRiskRange?.start || todayLocalDate();
     apiPost('/api/notes', {
       source: 'manual',
       raw_text: rawText,
-      note_date: todayLocalDate(),
+      note_date: inferredNoteDate,
     })
       .then((note) => {
-        setDraftText('');
+        setCategoryNoteDraft('');
+        setAddingNoteCategoryId('');
+        setSelectedTimelineCategoryId('');
+        if (row.id !== 'manual') {
+          setNotesTimelineCategoryAssignments((current) => ({ ...current, [note.id]: row.id }));
+        }
+        if (inferredRiskLevel) {
+          setNotesRiskLevels((current) => ({ ...current, [note.id]: inferredRiskLevel }));
+        }
+        if (inferredRiskRange) {
+          setNotesRiskRanges((current) => ({ ...current, [note.id]: inferredRiskRange }));
+        }
+        if (isRiskCategory) analyzeRiskNoteWithDeepSeek(note, rawText);
         const key = noteDateKey(note);
         if (key >= clampedRangeStart && key <= normalizedRangeEnd) {
           setNotes((current) => [note, ...current.filter((item) => item.id !== note.id)]);
           setSelectedId(note.id);
         } else {
           const nextRange = monthRangeForDate(key);
+          setMonth(nextRange.start.slice(0, 7));
           setRangeStart(nextRange.start);
           setRangeEnd(nextRange.end);
         }
@@ -4960,21 +7510,46 @@ function NotesPage({ searchTarget }) {
 
   const mergeNote = (nextNote) => {
     if (!nextNote?.id) return;
-    setSelectedNote(nextNote);
+    setSelectedNote((current) => (current?.id === nextNote.id ? nextNote : current));
     setNotes((current) => current.map((note) => (note.id === nextNote.id ? nextNote : note)));
     const key = noteDateKey(nextNote);
-    if (key && (key < monthBounds.start || key > monthBounds.end)) {
+    if (key && (key < clampedRangeStart || key > normalizedRangeEnd)) {
       const nextRange = monthRangeForDate(key);
+      showGlobalRangeRef.current = false;
+      setShowGlobalRange(false);
       setMonth(nextRange.start.slice(0, 7));
       setRangeStart(nextRange.start);
       setRangeEnd(nextRange.end);
     }
   };
 
-  const patchSelectedNote = (patch) => {
-    if (!selectedNote?.id) return Promise.resolve(null);
-    setSavingNoteId(selectedNote.id);
-    return fetch(`/api/notes/${encodeURIComponent(selectedNote.id)}`, {
+  const selectedNoteTimelineCategory = useMemo(() => (
+    selectedNote?.id
+      ? noteRows.find((row) => row.notes.some((note) => note.id === selectedNote.id)) || null
+      : null
+  ), [noteRows, selectedNote?.id]);
+
+  const patchSelectedNote = (patch, targetNoteId = selectedNote?.id) => {
+    if (!targetNoteId) return Promise.resolve(null);
+    const noteId = targetNoteId;
+    const targetNote = selectedNote?.id === noteId
+      ? selectedNote
+      : notesRef.current.find((note) => note.id === noteId);
+    if (!targetNote) return Promise.resolve(null);
+    const isRiskNote = riskCategoryNotes.some((note) => note.id === noteId);
+    const previousRange = notesRiskRanges[noteId];
+    const storedNoteDate = noteDateKey(notesRef.current.find((note) => note.id === noteId)) || noteDateKey(targetNote);
+    const rawTextChanged = Object.prototype.hasOwnProperty.call(patch, 'raw_text');
+    if (patch.metadata && typeof patch.metadata === 'object') {
+      const applyMetadataPatch = (note) => ({
+        ...note,
+        metadata: { ...(note?.metadata || {}), ...patch.metadata },
+      });
+      setSelectedNote((current) => (current?.id === noteId ? applyMetadataPatch(current) : current));
+      setNotes((current) => current.map((note) => (note.id === noteId ? applyMetadataPatch(note) : note)));
+    }
+    setSavingNoteId(noteId);
+    return fetch(`/api/notes/${encodeURIComponent(noteId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -4982,7 +7557,50 @@ function NotesPage({ searchTarget }) {
       .then(async (response) => {
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || response.statusText);
-        mergeNote(data);
+        const latestDraft = latestRawTextRef.current;
+        const hasNewerRawText = rawTextChanged
+          && latestDraft.noteId === noteId
+          && latestDraft.text !== String(patch.raw_text || '');
+        if (rawTextChanged && !hasNewerRawText && latestDraft.noteId === noteId) {
+          latestRawTextRef.current = { ...latestDraft, dirty: false };
+        }
+        mergeNote(hasNewerRawText
+          ? { ...data, raw_text: latestDraft.text, ai_status: 'pending' }
+          : data);
+        if (isRiskNote && patch.note_date) {
+          const oldStart = previousRange?.start || storedNoteDate || patch.note_date;
+          const oldEnd = previousRange?.end || oldStart;
+          const spanDays = Math.max(0, diffDays(oldStart, oldEnd));
+          const nextRange = { start: patch.note_date, end: addDays(patch.note_date, spanDays) };
+          setNotesRiskRanges((current) => ({ ...current, [noteId]: nextRange }));
+          riskDateSyncRef.current.add(noteId);
+        }
+        const titleChanged = Object.prototype.hasOwnProperty.call(patch, 'title');
+        if (isRiskNote && (rawTextChanged || titleChanged)) {
+          const nextText = String(rawTextChanged ? patch.raw_text || '' : patch.title || '');
+          const inferredRange = noteDateRangeHintFromText(nextText, noteRecordedAtDate(data));
+          const inferredLevel = riskLevelFromNoteText(nextText);
+          if (inferredRange) {
+            setNotesRiskRanges((current) => ({ ...current, [noteId]: inferredRange }));
+            if (inferredRange.start !== noteDateKey(data)) {
+              fetch(`/api/notes/${encodeURIComponent(noteId)}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ note_date: inferredRange.start }),
+              })
+                .then(async (dateResponse) => {
+                  const updatedNote = await dateResponse.json();
+                  if (!dateResponse.ok) throw new Error(updatedNote.error || dateResponse.statusText);
+                  setNotes((current) => current.map((item) => (item.id === updatedNote.id ? updatedNote : item)));
+                  setSelectedNote((current) => (current?.id === updatedNote.id ? updatedNote : current));
+                })
+                .catch((err) => setError(err.message));
+            }
+          }
+          if (inferredLevel) setNotesRiskLevels((current) => ({ ...current, [noteId]: inferredLevel }));
+          riskDateSyncRef.current.add(noteId);
+          if (rawTextChanged || inferredLevel) analyzeRiskNoteWithDeepSeek(data, nextText);
+        }
         return data;
       })
       .catch((err) => {
@@ -4990,6 +7608,245 @@ function NotesPage({ searchTarget }) {
         throw err;
       })
       .finally(() => setSavingNoteId(''));
+  };
+
+  const saveRawText = (noteId, text, immediate = false) => {
+    latestRawTextRef.current = { noteId, text, dirty: true };
+    if (rawTextSaveTimerRef.current) {
+      window.clearTimeout(rawTextSaveTimerRef.current);
+      rawTextSaveTimerRef.current = null;
+    }
+    const commit = () => {
+      rawTextSaveTimerRef.current = null;
+      const queuedSave = rawTextSaveQueueRef.current
+        .catch(() => {})
+        .then(() => patchSelectedNote({ raw_text: text, ai_status: 'pending' }, noteId));
+      rawTextSaveQueueRef.current = queuedSave;
+      return queuedSave;
+    };
+    if (immediate) return commit();
+    rawTextSaveTimerRef.current = window.setTimeout(commit, 400);
+    return Promise.resolve(null);
+  };
+
+  const updateSelectedRawText = (text) => {
+    const noteId = selectedNote?.id;
+    if (!noteId) return;
+    const applyRawText = (note) => ({ ...note, raw_text: text, ai_status: 'pending' });
+    setSelectedNote((current) => (current?.id === noteId ? applyRawText(current) : current));
+    setNotes((current) => current.map((note) => (note.id === noteId ? applyRawText(note) : note)));
+    saveRawText(noteId, text);
+  };
+
+  const addCompanyToNote = ({ label, ticker, importance, stock }) => {
+    const note = noteCompanyRequest?.note;
+    const name = String(label || '').trim();
+    if (!note?.id || !name) {
+      setNoteCompanyError('请选择或填写公司名称');
+      return;
+    }
+    const stockMetadata = stockMetadataFromIndex(stock);
+    const company = {
+      id: String(stockMetadata.ticker || ticker || name),
+      name,
+      ticker: String(stockMetadata.ticker || ticker || '').trim(),
+      importance: importance || 'p3',
+      ...stockMetadata,
+    };
+    const currentCompanies = Array.isArray(note.metadata?.linked_companies) ? note.metadata.linked_companies : [];
+    const companyKey = String(company.ticker || company.name).toLowerCase();
+    const linkedCompanies = [
+      ...currentCompanies.filter((item) => String(item?.ticker || item?.name || '').toLowerCase() !== companyKey),
+      company,
+    ];
+    const metadata = { ...(note.metadata || {}), linked_companies: linkedCompanies };
+    setSavingNoteCompany(true);
+    setNoteCompanyError('');
+    setNotes((current) => current.map((item) => (item.id === note.id ? { ...item, metadata } : item)));
+    setSelectedNote((current) => (current?.id === note.id ? { ...current, metadata: { ...(current.metadata || {}), linked_companies: linkedCompanies } } : current));
+    fetch(`/api/notes/${encodeURIComponent(note.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ metadata: { linked_companies: linkedCompanies } }),
+    })
+      .then(async (response) => {
+        const updatedNote = await response.json();
+        if (!response.ok) throw new Error(updatedNote.error || response.statusText);
+        setNotes((current) => current.map((item) => (item.id === updatedNote.id ? updatedNote : item)));
+        setSelectedNote((current) => (current?.id === updatedNote.id ? updatedNote : current));
+        setNoteCompanyRequest(null);
+      })
+      .catch((err) => setNoteCompanyError(err.message))
+      .finally(() => setSavingNoteCompany(false));
+  };
+
+  const removeCompanyFromNote = (note, company) => {
+    if (!note?.id || !company) return;
+    const companyKey = String(company.ticker || company.name || company.id || '').toLowerCase();
+    const currentCompanies = Array.isArray(note.metadata?.linked_companies) ? note.metadata.linked_companies : [];
+    const linkedCompanies = currentCompanies.filter((item) => (
+      String(item?.ticker || item?.name || item?.id || '').toLowerCase() !== companyKey
+    ));
+    const metadata = { ...(note.metadata || {}), linked_companies: linkedCompanies };
+    setNotes((current) => current.map((item) => (item.id === note.id ? { ...item, metadata } : item)));
+    setSelectedNote((current) => (current?.id === note.id ? { ...current, metadata: { ...(current.metadata || {}), linked_companies: linkedCompanies } } : current));
+    if (!linkedCompanies.length) {
+      setExpandedNoteCompanyIds((current) => current.filter((id) => id !== note.id));
+    }
+    fetch(`/api/notes/${encodeURIComponent(note.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ metadata: { linked_companies: linkedCompanies } }),
+    })
+      .then(async (response) => {
+        const updatedNote = await response.json();
+        if (!response.ok) throw new Error(updatedNote.error || response.statusText);
+        setNotes((current) => current.map((item) => (item.id === updatedNote.id ? updatedNote : item)));
+        setSelectedNote((current) => (current?.id === updatedNote.id ? updatedNote : current));
+      })
+      .catch((err) => {
+        setError(err.message);
+        loadNotes();
+      });
+  };
+
+  const patchSelectedNoteCategoryCurve = (settingPatch) => {
+    if (!selectedNote?.id || !selectedNoteTimelineCategory?.curveEnabled) return Promise.resolve(null);
+    const categoryId = selectedNoteTimelineCategory.id;
+    const currentCurves = selectedNote.metadata?.timeline_category_curves || {};
+    const currentSetting = noteCategoryCurveSetting(selectedNote, categoryId);
+    const nextSetting = { ...currentSetting, ...settingPatch };
+    if (nextSetting.end_date < nextSetting.start_date) nextSetting.end_date = nextSetting.start_date;
+    return patchSelectedNote({
+      metadata: {
+        timeline_category_curves: {
+          ...currentCurves,
+          [categoryId]: nextSetting,
+        },
+      },
+    });
+  };
+
+  const applyNoteCustomCurveLocally = (noteId, curve) => {
+    const applyCurve = (note) => ({
+      ...note,
+      metadata: { ...(note?.metadata || {}), custom_curve: curve },
+    });
+    setNotes((current) => {
+      const next = current.map((note) => (note.id === noteId ? applyCurve(note) : note));
+      notesRef.current = next;
+      return next;
+    });
+    setSelectedNote((current) => (current?.id === noteId ? applyCurve(current) : current));
+  };
+
+  const saveNoteCustomCurve = (noteId, curve) => {
+    const previousSave = customCurveSaveQueueRef.current[noteId] || Promise.resolve();
+    const queuedSave = previousSave
+      .catch(() => {})
+      .then(() => fetch(`/api/notes/${encodeURIComponent(noteId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ metadata: { custom_curve: curve } }),
+      }))
+      .then(async (response) => {
+        const updatedNote = await response.json();
+        if (!response.ok) throw new Error(updatedNote.error || response.statusText);
+        if (customCurveSaveQueueRef.current[noteId] !== queuedSave) return updatedNote;
+        setNotes((current) => {
+          const next = current.map((note) => (note.id === updatedNote.id ? updatedNote : note));
+          notesRef.current = next;
+          return next;
+        });
+        setSelectedNote((current) => (current?.id === updatedNote.id ? updatedNote : current));
+        return updatedNote;
+      })
+      .catch((err) => {
+        setError(err.message);
+        loadNotes();
+        throw err;
+      });
+    customCurveSaveQueueRef.current[noteId] = queuedSave;
+    void queuedSave.finally(() => {
+      if (customCurveSaveQueueRef.current[noteId] === queuedSave) delete customCurveSaveQueueRef.current[noteId];
+    }).catch(() => {});
+    return queuedSave;
+  };
+
+  const toggleSelectedNoteCustomCurve = (enabled) => {
+    if (!selectedNote?.id) return;
+    const fallbackColor = selectedNoteTimelineCategory?.color || '#8fa8e8';
+    const current = noteCustomCurve(selectedNote, fallbackColor);
+    let points = current.points;
+    if (enabled && points.length < 2) {
+      const startDate = noteTimelineRange(selectedNote, notesRiskRanges[selectedNote.id]).start || todayLocalDate();
+      points = [
+        { id: `custom-point-${Date.now()}-start`, date: startDate, value: 1 },
+        { id: `custom-point-${Date.now()}-end`, date: addDays(startDate, 7), value: 1 },
+      ];
+    }
+    const curve = { ...current, enabled, color: current.color || fallbackColor, points };
+    applyNoteCustomCurveLocally(selectedNote.id, curve);
+    saveNoteCustomCurve(selectedNote.id, curve).catch(() => {});
+    if (!enabled) setSelectedCustomCurveNode(null);
+  };
+
+  const patchSelectedNoteCustomCurve = (curvePatch) => {
+    if (!selectedNote?.id) return;
+    const current = noteCustomCurve(selectedNote, selectedNoteTimelineCategory?.color);
+    const curve = { ...current, ...curvePatch };
+    applyNoteCustomCurveLocally(selectedNote.id, curve);
+    saveNoteCustomCurve(selectedNote.id, curve).catch(() => {});
+  };
+
+  const selectCustomCurveNode = (noteId, nodeId) => {
+    setSelectedTimelineCategoryId('');
+    setSelectedId(noteId);
+    setSelectedCustomCurveNode({ noteId, nodeId });
+  };
+
+  const updateCustomCurvePoint = (noteId, nodeId, pointPatch, save = false) => {
+    const note = notesRef.current.find((item) => item.id === noteId);
+    if (!note) return;
+    const row = noteRows.find((item) => item.notes.some((candidate) => candidate.id === noteId));
+    const current = noteCustomCurve(note, row?.color);
+    const curve = {
+      ...current,
+      points: current.points
+        .map((point) => (point.id === nodeId ? { ...point, ...pointPatch } : point))
+        .sort((left, right) => left.date.localeCompare(right.date) || left.id.localeCompare(right.id)),
+    };
+    applyNoteCustomCurveLocally(noteId, curve);
+    if (save) saveNoteCustomCurve(noteId, curve).catch(() => {});
+  };
+
+  const addCustomCurvePoint = (noteId, point) => {
+    const note = notesRef.current.find((item) => item.id === noteId);
+    if (!note) return;
+    const row = noteRows.find((item) => item.notes.some((candidate) => candidate.id === noteId));
+    const current = noteCustomCurve(note, row?.color);
+    const existing = current.points.find((item) => item.date === point.date);
+    const nodeId = existing?.id || `custom-point-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+    const points = existing
+      ? current.points.map((item) => (item.id === nodeId ? { ...item, value: point.value } : item))
+      : [...current.points, { id: nodeId, date: point.date, value: point.value }];
+    const curve = { ...current, points: points.sort((left, right) => left.date.localeCompare(right.date) || left.id.localeCompare(right.id)) };
+    applyNoteCustomCurveLocally(noteId, curve);
+    saveNoteCustomCurve(noteId, curve).catch(() => {});
+    selectCustomCurveNode(noteId, nodeId);
+  };
+
+  const deleteSelectedCustomCurveNode = () => {
+    if (!selectedNote?.id || selectedCustomCurveNode?.noteId !== selectedNote.id) return;
+    const current = noteCustomCurve(selectedNote, selectedNoteTimelineCategory?.color);
+    if (current.points.length <= 2) {
+      setError('自定义曲线至少保留两个节点');
+      return;
+    }
+    const curve = { ...current, points: current.points.filter((point) => point.id !== selectedCustomCurveNode.nodeId) };
+    applyNoteCustomCurveLocally(selectedNote.id, curve);
+    saveNoteCustomCurve(selectedNote.id, curve).catch(() => {});
+    setSelectedCustomCurveNode(null);
   };
 
   const processSelectedNote = () => {
@@ -5008,19 +7865,6 @@ function NotesPage({ searchTarget }) {
     patchSelectedNote({ status: 'archived' }).catch(() => {});
   };
 
-  const toggleTimelineNoteRaw = (noteId) => {
-    if (!noteId) return;
-    setExpandedTimelineNoteIds((current) => {
-      const next = new Set(current);
-      if (next.has(noteId)) {
-        next.delete(noteId);
-      } else {
-        next.add(noteId);
-      }
-      return next;
-    });
-  };
-
   const deleteNote = (noteToDelete, options = {}) => {
     if (!noteToDelete?.id) return;
     if (options.confirm !== false) {
@@ -5032,12 +7876,6 @@ function NotesPage({ searchTarget }) {
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || response.statusText);
         setNotes((current) => current.filter((note) => note.id !== noteToDelete.id));
-        setExpandedTimelineNoteIds((current) => {
-          if (!current.has(noteToDelete.id)) return current;
-          const next = new Set(current);
-          next.delete(noteToDelete.id);
-          return next;
-        });
         setSelectedNote((current) => (current?.id === noteToDelete.id ? null : current));
         setSelectedId((current) => (current === noteToDelete.id ? '' : current));
       })
@@ -5054,11 +7892,58 @@ function NotesPage({ searchTarget }) {
   const detailedSummary = ai?.detailed_summary || '';
   const tags = ai?.tags || [];
   const entities = ai?.entities || [];
-  const actions = ai?.action_items || [];
-  const links = selectedNote?.links || [];
+  const selectedNoteCategoryLabel = selectedNoteTimelineCategory?.label || '';
+  const selectedNoteIsRiskCategory = isRiskNoteCategory(selectedNoteCategoryLabel);
+  const selectedNoteIsEventCategory = isEventNoteCategory(selectedNoteCategoryLabel);
+  const selectedNoteIsCycleCategory = isCycleNoteCategory(selectedNoteCategoryLabel);
+  const selectedNoteEventSetting = selectedNote
+    ? noteEventSetting(selectedNote)
+    : { enabled: false, startDate: '', endDate: '', importance: 0 };
+  const selectedNoteHasBuiltInCategoryCard = selectedNoteIsRiskCategory || selectedNoteIsEventCategory || selectedNoteIsCycleCategory;
+  const selectedCategoryCurveSetting = selectedNote
+    && selectedNoteTimelineCategory?.curveEnabled
+    && !selectedNoteHasBuiltInCategoryCard
+    ? noteCategoryCurveSetting(selectedNote, selectedNoteTimelineCategory.id)
+    : null;
+  const selectedNoteCustomCurve = selectedNote
+    ? noteCustomCurve(selectedNote, selectedNoteTimelineCategory?.color)
+    : { enabled: false, color: '#8fa8e8', lineStyle: 'solid', points: [] };
+  const selectedNoteCustomCurvePoint = selectedCustomCurveNode?.noteId === selectedNote?.id
+    ? selectedNoteCustomCurve.points.find((point) => point.id === selectedCustomCurveNode.nodeId) || null
+    : null;
+  const addSelectedCustomCurvePoint = () => {
+    if (!selectedNote?.id) return;
+    const usedDates = new Set(selectedNoteCustomCurve.points.map((point) => point.date));
+    const anchorPoint = selectedNoteCustomCurvePoint
+      || selectedNoteCustomCurve.points[selectedNoteCustomCurve.points.length - 1]
+      || {
+        date: noteTimelineRange(selectedNote, notesRiskRanges[selectedNote.id]).start || todayLocalDate(),
+        value: 1,
+      };
+    const anchorIndex = days.findIndex((day) => day.key === anchorPoint.date);
+    let candidateDate = '';
+    if (anchorIndex >= 0) {
+      for (let distance = 1; distance < days.length && !candidateDate; distance += 1) {
+        const nextDate = days[anchorIndex + distance]?.key;
+        const previousDate = days[anchorIndex - distance]?.key;
+        if (nextDate && !usedDates.has(nextDate)) candidateDate = nextDate;
+        else if (previousDate && !usedDates.has(previousDate)) candidateDate = previousDate;
+      }
+    }
+    if (!candidateDate) {
+      candidateDate = addDays(anchorPoint.date, 1);
+      while (usedDates.has(candidateDate)) candidateDate = addDays(candidateDate, 1);
+    }
+    addCustomCurvePoint(selectedNote.id, { date: candidateDate, value: anchorPoint.value });
+  };
+  const selectedLinkedCompanies = Array.isArray(selectedNote?.metadata?.linked_companies)
+    ? selectedNote.metadata.linked_companies
+    : [];
+  const currentNotesDate = todayLocalDate();
+  const currentNotesDayIndex = days.findIndex((day) => day.key === currentNotesDate);
 
   return (
-    <section className={`notesPage ${notesRankCollapsed ? 'notesPageRankCollapsed' : ''}`}>
+    <section className={`notesPage ${notesRankCollapsed ? 'notesPageRankCollapsed' : ''}`} style={{ '--notes-rank-width': `${notesRankWidth}px` }}>
       <aside className="notesRankRail">
         <div className="notesRankTabs" aria-label="笔记分类排行切换">
           <button
@@ -5097,88 +7982,199 @@ function NotesPage({ searchTarget }) {
               <small>清除筛选</small>
             </button>
           ) : null}
-          <div className="notesRankList">
+          <div className={`notesRankList ${notesRankMode === 'priority' ? 'notesRankListAllNotes' : ''}`}>
             {notesRankItems.length ? notesRankItems.map((item, index) => {
-              const active = activeNoteRankFilter?.mode === notesRankMode && activeNoteRankFilter?.key === item.key;
+              const active = item.note
+                ? selectedId === item.note.id
+                : activeNoteRankFilter?.mode === notesRankMode && activeNoteRankFilter?.key === item.key;
               return (
                 <button
                   type="button"
                   key={`${notesRankMode}:${item.key}`}
-                  className={active ? 'notesRankItem notesRankItemActive' : 'notesRankItem'}
-                  onClick={() => setActiveNoteRankFilter(active ? null : { mode: notesRankMode, key: item.key, label: item.label })}
+                  className={`${active ? 'notesRankItem notesRankItemActive' : 'notesRankItem'} ${item.note ? `notesRankItemNote priority-${notePriorityLevel(item.note)}` : ''}`}
+                  onClick={() => {
+                    if (item.note) {
+                      setSelectedTimelineCategoryId('');
+                      setSelectedId(item.note.id);
+                      return;
+                    }
+                    setActiveNoteRankFilter(active ? null : { mode: notesRankMode, key: item.key, label: item.label });
+                  }}
                 >
                   <em>{String(index + 1).padStart(2, '0')}</em>
-                  <span>{item.label}</span>
-                  <b>{item.count}</b>
+                  <span
+                    title={item.note ? '双击查找产业链相关板块' : undefined}
+                    onDoubleClick={item.note ? (event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      onOpenIndustryLabel?.(item.label);
+                    } : undefined}
+                  >
+                    {item.label}
+                  </span>
+                  <b>{item.badge || item.count}</b>
                   {item.muted ? <small>{item.muted}</small> : null}
                 </button>
               );
             }) : (
-              <div className="notesRankEmpty">当前范围暂无分类</div>
+              <div className="notesRankEmpty">当前范围暂无{notesRankMode === 'priority' ? '笔记' : '分类'}</div>
             )}
           </div>
         </div>
+        {notesRankCollapsed ? null : (
+          <button
+            type="button"
+            className="notesRankResizeHandle"
+            aria-label="调整分类排行宽度"
+            title="拖拽调整宽度"
+            onPointerDown={startNotesRankResize}
+          />
+        )}
       </aside>
       <div className="notesMain">
         <div className="notesToolbar">
           <button type="button" aria-label="上一段" onClick={() => shiftNotesRange(-1)}>‹</button>
-          <b>{monthTitle(month)}</b>
+          <b>全局时间</b>
           <div className="notesRangeEditor">
             <label>
               <span>开始</span>
-              <input type="date" value={clampedRangeStart} min={monthBounds.start} max={normalizedRangeEnd} onInput={(event) => changeNotesRangeStart(event.target.value)} onChange={(event) => changeNotesRangeStart(event.target.value)} />
+              <input type="date" value={clampedRangeStart} max={normalizedRangeEnd} onInput={(event) => changeNotesRangeStart(event.target.value)} onChange={(event) => changeNotesRangeStart(event.target.value)} />
             </label>
             <label>
               <span>结束</span>
-              <input type="date" value={normalizedRangeEnd} min={clampedRangeStart} max={monthBounds.end} onInput={(event) => changeNotesRangeEnd(event.target.value)} onChange={(event) => changeNotesRangeEnd(event.target.value)} />
+              <input type="date" value={normalizedRangeEnd} min={clampedRangeStart} onInput={(event) => changeNotesRangeEnd(event.target.value)} onChange={(event) => changeNotesRangeEnd(event.target.value)} />
             </label>
           </div>
           <button type="button" aria-label="下一段" onClick={() => shiftNotesRange(1)}>›</button>
-          <button type="button" onClick={jumpNotesToCurrentMonth}>本月</button>
-          <button type="button" onClick={() => loadNotes()}>{loading ? '刷新中' : '刷新'}</button>
+          <button type="button" onClick={showAllNotesTimeline}>全部</button>
+          <button type="button" onClick={refreshNotesAndMarket}>{loading || marketKlineLoading ? '刷新中' : '刷新'}</button>
           <span className="notesStatusSummary">
             本月 {noteStats.total} · 当前范围 {noteStats.rangeTotal} · 待整理 {noteStats.pending} · 已整理 {noteStats.done}
           </span>
         </div>
         {error ? <div className="notesError">{error}</div> : null}
-        <form className="noteQuickCapture" onSubmit={addManualNote}>
-          <textarea
-            value={draftText}
-            onChange={(event) => setDraftText(event.target.value)}
-            placeholder="手动补记一条笔记..."
-            aria-label="手动补记"
-            rows={2}
-          />
-          <button type="submit">保存</button>
-        </form>
-        <div className="notesTimelineBoard" ref={notesTimelineBoardRef} onScroll={updateNotesScrollThumb}>
+        <NotesRiskChart
+          days={days}
+          notes={visibleRiskCategoryNotes}
+          eventNotes={visibleEventNotesInRange}
+          cycleNotes={visibleCycleNotesInRange}
+          categoryCurves={enabledTimelineCategoryCurves}
+          customCurves={enabledNoteCustomCurves}
+          selectedCustomCurveNode={selectedCustomCurveNode}
+          onCustomCurvePointAdd={addCustomCurvePoint}
+          onCustomCurvePointPreview={(noteId, nodeId, point) => updateCustomCurvePoint(noteId, nodeId, point, false)}
+          onCustomCurvePointCommit={(noteId, nodeId, point) => updateCustomCurvePoint(noteId, nodeId, point, true)}
+          onCustomCurvePointSelect={selectCustomCurveNode}
+          highlightedNoteId={highlightedTimelineNoteId}
+          onCurveNoteHighlight={setCurveLinkedNotes}
+          onEventDoubleClick={focusTimelineEventNote}
+          marketCandles={marketCandles}
+          marketInstrument={marketKlineState.instrument}
+          marketVisible={marketKlineState.visible}
+          curvesVisible={marketKlineState.curvesVisible}
+          curveOpacity={marketKlineState.curveOpacity}
+          marketLoading={marketKlineLoading}
+          marketError={marketKlineError}
+          marketBoardOptions={marketBoardOptions}
+          marketSavedBoards={marketKlineState.boards || []}
+          marketBoardQuery={marketKlineState.boardQuery}
+          onMarketIndexChange={selectMarketIndex}
+          onMarketBoardChange={selectMarketBoard}
+          onMarketBoardSearchChange={changeMarketBoardSearch}
+          onMarketBoardAdd={addMarketBoard}
+          onMarketBoardRemove={removeMarketBoard}
+          onMarketVisibleChange={(visible) => setMarketKlineState((current) => ({ ...current, visible }))}
+          onCurvesVisibleChange={(curvesVisible) => setMarketKlineState((current) => ({ ...current, curvesVisible }))}
+          onCurveOpacityChange={(curveOpacity) => setMarketKlineState((current) => ({ ...current, curveOpacity }))}
+          riskLevels={notesRiskLevels}
+          riskRanges={notesRiskRanges}
+          riskCurveStyle={riskTimelineCategoryStyle}
+          cycleCurveStyle={cycleTimelineCategoryStyle}
+          viewportWidth={notesViewportWidth}
+          sidebarWidth={notesTimelineSidebarWidth}
+          dayWidth={notesTimelineDayWidth}
+        />
+        <div
+          className="notesTimelineBoard"
+          ref={notesTimelineBoardRef}
+          onScroll={updateNotesScrollThumb}
+          onClick={(event) => {
+            if (event.target.closest('.notesTimelineNote, .notesTimelineRowHead, button, input, select')) return;
+            setSelectedId('');
+            setSelectedTimelineCategoryId('');
+          }}
+        >
           <div className="notesTimelineHeader" style={{ gridTemplateColumns: notesTimelineLayoutTemplate }}>
             <div className="notesTimelineCorner">
               <span>分类</span>
-              <b>{noteRows.length}</b>
+              <div className="notesTimelineCornerActions">
+                <b>{noteRows.length}</b>
+                <button type="button" onClick={addNotesTimelineCategory} title="手动添加分类" aria-label="手动添加分类">＋</button>
+              </div>
             </div>
             <div className={`notesTimelineDays notesTimelineDays-${notesTimelineDateMode}`} style={{ gridTemplateColumns: notesTimelineGridTemplate, width: `${notesTimelineTrackWidth}px` }}>
-              {days.map((day) => (
-                <div className="notesTimelineDay" key={day.key} title={`${day.month}.${day.day} 周${day.weekday}`}>
-                  <b>{notesTimelineDateMode === 'full' ? `${day.month}.${day.day}` : day.day}</b>
-                  {notesTimelineDateMode === 'full' ? <span>周{day.weekday}</span> : null}
-                </div>
-              ))}
+              {days.map((day, dayIndex) => {
+                const riskPeak = riskPeakDates.risk.includes(day.key);
+                const opportunityPeak = riskPeakDates.opportunity.includes(day.key);
+                const previousDay = days[dayIndex - 1]?.key;
+                const nextDay = days[dayIndex + 1]?.key;
+                const riskStart = riskPeak && !riskPeakDates.risk.includes(previousDay);
+                const riskEnd = riskPeak && !riskPeakDates.risk.includes(nextDay);
+                const opportunityStart = opportunityPeak && !riskPeakDates.opportunity.includes(previousDay);
+                const opportunityEnd = opportunityPeak && !riskPeakDates.opportunity.includes(nextDay);
+                return (
+                  <div
+                    className={`notesTimelineDay ${day.isHoliday ? 'notesTimelineDayHoliday' : day.isWeekend ? 'notesTimelineDayWeekend' : day.isAdjustedWorkday ? 'notesTimelineDayAdjustedWorkday' : ''} ${day.key === currentNotesDate ? 'notesTimelineDayToday' : ''} ${riskPeak ? 'notesTimelineDayRiskPeak' : ''} ${opportunityPeak ? 'notesTimelineDayOpportunityPeak' : ''}`}
+                    key={day.key}
+                    title={`${day.month}.${day.day} 周${day.weekday}${day.holidayName ? ` · ${day.holidayName}` : day.isAdjustedWorkday ? ' · 调休上班' : day.isWeekend ? ' · 周末' : ''}`}
+                  >
+                    {riskPeak ? <i className={`notesTimelinePeakRange notesTimelineRiskPeakRange ${riskStart ? 'notesTimelinePeakRangeStart' : ''} ${riskEnd ? 'notesTimelinePeakRangeEnd' : ''}`} /> : null}
+                    {opportunityPeak ? <i className={`notesTimelinePeakRange notesTimelineOpportunityPeakRange ${opportunityStart ? 'notesTimelinePeakRangeStart' : ''} ${opportunityEnd ? 'notesTimelinePeakRangeEnd' : ''}`} /> : null}
+                    <b>{notesTimelineDateMode === 'full' ? `${day.month}.${day.day}` : day.day}</b>
+                    {notesTimelineDateMode === 'full' ? <span>周{day.weekday}</span> : null}
+                  </div>
+                );
+              })}
             </div>
           </div>
           <div className="notesTimelineRows">
             {noteRows.map((row) => (
-              <section className="notesTimelineRow" key={row.id} style={{ gridTemplateColumns: notesTimelineLayoutTemplate }}>
+              <section
+                className={`notesTimelineRow ${row.collapsed ? 'notesTimelineRowCollapsed' : ''} ${isRiskNoteCategory(row.label) ? 'notesTimelineRowRisk' : /产业链?周期|周期/.test(row.label) ? 'notesTimelineRowCycle' : /重要事件|事件/.test(row.label) ? 'notesTimelineRowEvent' : ''}`}
+                key={row.id}
+                style={{ gridTemplateColumns: notesTimelineLayoutTemplate, '--notes-category-color': row.color }}
+              >
                 <div
                   className={`notesTimelineRowHead ${draggingTimelineRowId === row.id ? 'notesTimelineRowHeadDragging' : ''} ${timelineRowDropTargetId === row.id ? 'notesTimelineRowHeadDropTarget' : ''}`}
                   draggable
-                  title="拖拽调整分类顺序"
+                  title={row.collapsed ? '点击展开；拖拽调整分类顺序' : '点击折叠；拖拽调整分类顺序'}
+                  role="button"
+                  tabIndex={0}
+                  aria-expanded={!row.collapsed}
+                  onClick={(event) => {
+                    if (event.target.closest('button')) return;
+                    setSelectedTimelineCategoryId(row.id);
+                    toggleNotesTimelineRow(row.id);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.target.closest('button')) return;
+                    if (event.key !== 'Enter' && event.key !== ' ') return;
+                    event.preventDefault();
+                    setSelectedTimelineCategoryId(row.id);
+                    toggleNotesTimelineRow(row.id);
+                  }}
                   onDragStart={(event) => {
                     event.dataTransfer.effectAllowed = 'move';
                     event.dataTransfer.setData('application/x-ai-note-row-id', row.id);
                     setDraggingTimelineRowId(row.id);
                   }}
                   onDragOver={(event) => {
+                    const draggedNoteId = event.dataTransfer.getData('application/x-ai-note-id') || draggingTimelineNote?.id;
+                    if (draggedNoteId) {
+                      event.preventDefault();
+                      event.dataTransfer.dropEffect = 'move';
+                      return;
+                    }
                     const draggedId = event.dataTransfer.getData('application/x-ai-note-row-id') || draggingTimelineRowId;
                     if (!draggedId || draggedId === row.id) return;
                     event.preventDefault();
@@ -5189,6 +8185,15 @@ function NotesPage({ searchTarget }) {
                     setTimelineRowDropTargetId((current) => (current === row.id ? '' : current));
                   }}
                   onDrop={(event) => {
+                    const draggedNoteId = event.dataTransfer.getData('application/x-ai-note-id') || draggingTimelineNote?.id;
+                    if (draggedNoteId) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      assignNoteToTimelineRow(draggedNoteId, row);
+                      setDraggingTimelineNote(null);
+                      setTimelineNoteDropTarget(null);
+                      return;
+                    }
                     const draggedId = event.dataTransfer.getData('application/x-ai-note-row-id') || draggingTimelineRowId;
                     if (draggedId && draggedId !== row.id) {
                       event.preventDefault();
@@ -5203,8 +8208,75 @@ function NotesPage({ searchTarget }) {
                     setTimelineRowDropTargetId('');
                   }}
                 >
-                  <b>{row.label}</b>
-                  <small>{row.muted}</small>
+                  <div className="notesTimelineRowTitle">
+                    <button
+                      type="button"
+                      className={`notesTimelineRowCurveVisibility ${row.curveVisible ? 'notesTimelineRowCurveVisibilityOn' : 'notesTimelineRowCurveVisibilityOff'}`}
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setSelectedCustomCurveNode(null);
+                        setNotesTimelineCategoryCurveVisibility((current) => ({
+                          ...current,
+                          [row.id]: !row.curveVisible,
+                        }));
+                      }}
+                      title={row.curveVisible ? `隐藏${row.label}曲线` : `显示${row.label}曲线`}
+                      aria-label={row.curveVisible ? `隐藏${row.label}曲线` : `显示${row.label}曲线`}
+                      aria-pressed={row.curveVisible}
+                    >
+                      <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M2.5 12s3.6-6 9.5-6 9.5 6 9.5 6-3.6 6-9.5 6-9.5-6-9.5-6Z" />
+                        <circle cx="12" cy="12" r="2.7" />
+                        {!row.curveVisible ? <path className="notesTimelineRowCurveVisibilitySlash" d="M4 4 20 20" /> : null}
+                      </svg>
+                    </button>
+                    <InlineEditableText
+                      as="b"
+                      value={row.label}
+                      title="双击原位改名"
+                      onCommit={(label) => renameNotesTimelineCategory(row, label)}
+                    >
+                      {row.label}
+                    </InlineEditableText>
+                    <button
+                      type="button"
+                      className="notesTimelineRowAdd"
+                      onClick={(event) => beginAddCategoryNote(event, row)}
+                      title={`在${row.label}中添加笔记`}
+                      aria-label={`在${row.label}中添加笔记`}
+                    >
+                      ＋
+                    </button>
+                    {row.custom ? (
+                      <button type="button" className="notesTimelineRowDelete" onClick={(event) => deleteNotesTimelineCategory(event, row)} title="删除分类" aria-label={`删除${row.label}`}>×</button>
+                    ) : null}
+                  </div>
+                  {addingNoteCategoryId === row.id ? (
+                    <form
+                      className="notesTimelineCategoryCapture"
+                      onSubmit={(event) => addCategoryNote(event, row)}
+                      onClick={(event) => event.stopPropagation()}
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onKeyDown={(event) => event.stopPropagation()}
+                    >
+                      <input
+                        autoFocus
+                        draggable={false}
+                        value={categoryNoteDraft}
+                        onChange={(event) => setCategoryNoteDraft(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key !== 'Escape') return;
+                          event.preventDefault();
+                          setAddingNoteCategoryId('');
+                          setCategoryNoteDraft('');
+                        }}
+                        placeholder={isRiskNoteCategory(row.label) ? '例：7月15日 高风险…' : '输入笔记，回车保存'}
+                        aria-label={`在${row.label}中输入笔记`}
+                      />
+                      <button type="submit">保存</button>
+                    </form>
+                  ) : row.collapsed ? null : <small>{row.custom ? '拖动笔记到这里归类' : row.muted}</small>}
                   <em>{row.notes.length}</em>
                 </div>
                 <div
@@ -5214,47 +8286,82 @@ function NotesPage({ searchTarget }) {
                     width: `${notesTimelineTrackWidth}px`,
                     minHeight: `${row.rowHeight}px`,
                   }}
+                  onDragOver={(event) => {
+                    const draggedNoteId = event.dataTransfer.getData('application/x-ai-note-id') || draggingTimelineNote?.id;
+                    if (!draggedNoteId) return;
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = 'move';
+                  }}
+                  onDrop={(event) => {
+                    const draggedNoteId = event.dataTransfer.getData('application/x-ai-note-id') || draggingTimelineNote?.id;
+                    if (!draggedNoteId) return;
+                    event.preventDefault();
+                    const rect = event.currentTarget.getBoundingClientRect();
+                    const dayIndexAtPointer = Math.max(0, Math.min(days.length - 1, Math.floor((event.clientX - rect.left) / notesTimelineDayWidth)));
+                    const targetDate = days[dayIndexAtPointer]?.key;
+                    const draggedNote = notes.find((item) => item.id === draggedNoteId);
+                    if (draggedNote && targetDate) moveTimelineNoteToDate(draggedNote, targetDate);
+                  }}
                 >
-                  {days.map((day) => <div className="notesTimelineCell" key={`${row.id}:${day.key}`} />)}
-                  {days.flatMap((day, dayIndex) => {
+                  {currentNotesDayIndex >= 0 ? (
+                    <div
+                      className="notesTimelineTodayGuide"
+                      style={{ left: `${(currentNotesDayIndex + 0.5) * notesTimelineDayWidth}px` }}
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                  {row.collapsed ? null : days.map((day) => <div className={`notesTimelineCell ${day.isHoliday ? 'notesTimelineCellHoliday' : day.isWeekend ? 'notesTimelineCellWeekend' : ''}`} key={`${row.id}:${day.key}`} />)}
+                  {row.collapsed ? null : days.flatMap((day, dayIndex) => {
                     const groupKey = `${row.id}:${day.key}`;
                     const groupNoteIds = (row.notesByDay[day.key] || []).map((note) => note.id);
                     return (row.notesByDay[day.key] || []).map((note, noteIndex) => (
                     (() => {
                       const priority = notePriorityLevel(note);
                       const priorityLabel = importanceLabel(priority);
+                      const riskLevel = noteRiskLevel(note.id, notesRiskLevels);
+                      const riskLabel = riskLevel > 0 ? `风险 +${riskLevel}` : riskLevel < 0 ? `机会 ${riskLevel}` : '中性 0';
+                      const isRiskNote = isRiskNoteCategory(row.label);
+                      const eventSetting = noteEventSetting(note);
+                      const eventImportance = eventSetting.importance;
+                      const linkedCompanies = Array.isArray(note.metadata?.linked_companies) ? note.metadata.linked_companies : [];
+                      const companiesExpanded = expandedNoteCompanyIds.includes(note.id);
+                      const riskRange = notesRiskRanges[note.id];
+                      const timelineRange = noteTimelineRange(note, riskRange);
+                      const visibleRiskStart = timelineRange.start < clampedRangeStart ? clampedRangeStart : timelineRange.start;
+                      const visibleRiskEnd = timelineRange.end > normalizedRangeEnd ? normalizedRangeEnd : timelineRange.end;
+                      const riskSpanDays = visibleRiskStart && visibleRiskEnd && visibleRiskEnd >= visibleRiskStart
+                        ? Math.max(1, diffDays(visibleRiskStart, visibleRiskEnd) + 1)
+                        : 1;
                       const title = noteTitle(note);
                       const titleWidth = Array.from(title).reduce((width, char) => width + (/[\u4e00-\u9fff]/.test(char) ? 13 : 7), 32);
                       const baseWidth = Math.max(88, notesTimelineDayWidth - Math.min(16, Math.max(2, notesTimelineDayWidth * 0.16)));
-                      const expandedWidth = Math.min(360, Math.max(baseWidth, titleWidth));
-                      const rawExpanded = expandedTimelineNoteIds.has(note.id);
-                      const noteHeight = rawExpanded ? timelineExpandedNoteHeight(note) : notesTimelineCollapsedNoteHeight;
-                      const cardWidth = rawExpanded ? Math.max(notesTimelineExpandedCardWidth, expandedWidth) : expandedWidth;
+                      const durationWidth = riskSpanDays > 1 ? riskSpanDays * notesTimelineDayWidth - 12 : 0;
+                      const cardWidth = Math.min(notesTimelineTrackWidth, Math.max(baseWidth, titleWidth + 30, durationWidth));
                       const noteTop = row.noteTops[note.id] ?? row.dayOffsets[day.key] ?? 0;
                       const dragActive = draggingTimelineNote?.id === note.id;
                       const dragTarget = timelineNoteDropTarget?.id === note.id && timelineNoteDropTarget?.groupKey === groupKey;
-                      const toggleRaw = (event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        setSelectedId(note.id);
-                        toggleTimelineNoteRaw(note.id);
-                      };
                       return (
                     <div
                       role="button"
                       tabIndex={0}
-                      aria-expanded={rawExpanded}
+                      data-note-id={note.id}
                       draggable
-                      className={`notesTimelineNote ${rawExpanded ? 'notesTimelineNoteExpanded' : ''} ${selectedId === note.id ? 'notesTimelineNoteSelected' : ''} ${dragActive ? 'notesTimelineNoteDragging' : ''} ${dragTarget ? 'notesTimelineNoteDropTarget' : ''} notesTimelineNote-${note.ai_status || 'pending'} priority-${priority}`}
+                      className={`notesTimelineNote ${companiesExpanded ? 'notesTimelineNoteCompaniesOpen' : ''} ${selectedId === note.id ? 'notesTimelineNoteSelected' : ''} ${dragActive ? 'notesTimelineNoteDragging' : ''} ${dragTarget ? 'notesTimelineNoteDropTarget' : ''} ${curveLinkedNotes.ids.includes(note.id) ? `notesTimelineNoteCurveLinked notesTimelineNoteCurveLinked-${curveLinkedNotes.tone}` : ''} notesTimelineNote-${note.ai_status || 'pending'} priority-${priority}`}
                       key={note.id}
                       style={{
                         left: `${dayIndex * notesTimelineDayWidth + Math.min(8, Math.max(1, notesTimelineDayWidth * 0.08))}px`,
                         top: `${10 + noteTop}px`,
                         width: `${cardWidth}px`,
-                        height: `${noteHeight}px`,
-                        zIndex: rawExpanded ? 80 + dayIndex : 2 + dayIndex,
+                        height: `${notesTimelineCollapsedNoteHeight}px`,
+                        zIndex: companiesExpanded ? 2000 : 2 + dayIndex,
+                        ...(curveLinkedNotes.color ? { '--curve-link-color': curveLinkedNotes.color } : {}),
                       }}
                       onDragStart={(event) => {
+                        if (event.target.closest('select, input, button, .notesTimelineNoteCompanyPopover')) {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          return;
+                        }
                         event.dataTransfer.effectAllowed = 'move';
                         event.dataTransfer.setData('application/x-ai-note-id', note.id);
                         event.dataTransfer.setData('application/x-ai-note-group', groupKey);
@@ -5286,8 +8393,20 @@ function NotesPage({ searchTarget }) {
                         setDraggingTimelineNote(null);
                         setTimelineNoteDropTarget(null);
                       }}
-                      onClick={() => setSelectedId(note.id)}
-                      onDoubleClick={toggleRaw}
+                      onClick={() => {
+                        setSelectedTimelineCategoryId('');
+                        setSelectedId((current) => (current === note.id ? '' : note.id));
+                      }}
+                      onMouseEnter={() => {
+                        setHighlightedTimelineNoteId(note.id);
+                        if (eventImportance > 0) setCurveLinkedNotes({ ids: [note.id], tone: 'event' });
+                      }}
+                      onMouseLeave={() => {
+                        setHighlightedTimelineNoteId((current) => (current === note.id ? '' : current));
+                        if (eventImportance > 0) {
+                          setCurveLinkedNotes((current) => (current.ids.includes(note.id) ? { ids: [], tone: '' } : current));
+                        }
+                      }}
                       onKeyDown={(event) => {
                         if (event.key === 'Backspace' || event.key === 'Delete') {
                           event.preventDefault();
@@ -5297,27 +8416,178 @@ function NotesPage({ searchTarget }) {
                         }
                         if (event.key === 'Enter' || event.key === ' ') {
                           event.preventDefault();
+                          setSelectedTimelineCategoryId('');
                           setSelectedId(note.id);
                         }
                       }}
-                      title={`${priorityLabel} · ${noteStatusLabel(note)} · ${formatNoteRecordTime(note)} · 双击展开原文`}
-                    >
+                      title={`${priorityLabel} · ${riskRange?.end > riskRange?.start ? `${riskRange.start} 至 ${riskRange.end} · ` : ''}${noteStatusLabel(note)} · ${formatNoteRecordTime(note)}`}
+                      >
                       <div className="notesTimelineNoteHead">
-                        <b className="notesTimelineNoteTitle" onClick={toggleRaw}>{title}</b>
+                        <b
+                          className="notesTimelineNoteTitle"
+                          title="双击查找产业链相关板块"
+                          onDoubleClick={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            onOpenIndustryLabel?.(title);
+                          }}
+                        >
+                          {title}
+                        </b>
+                        {isRiskNote ? (
+                          <select
+                            className={`notesTimelineRiskSelect notesTimelineRisk-${riskLevel}`}
+                            value={riskLevel}
+                            aria-label={`${title}风险机会系数`}
+                            title={`${riskLabel} · 双击归零`}
+                            draggable={false}
+                            onPointerDown={(event) => event.stopPropagation()}
+                            onMouseDown={(event) => event.stopPropagation()}
+                            onDragStart={(event) => {
+                              event.preventDefault();
+                              event.stopPropagation();
+                            }}
+                            onClick={(event) => event.stopPropagation()}
+                            onDoubleClick={(event) => {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              changeNoteRiskLevel(note.id, 0);
+                            }}
+                            onKeyDown={(event) => event.stopPropagation()}
+                            onChange={(event) => changeNoteRiskLevel(note.id, event.target.value)}
+                          >
+                            <option value="3">+3</option>
+                            <option value="2">+2</option>
+                            <option value="1">+1</option>
+                            <option value="0">0</option>
+                            <option value="-1">-1</option>
+                            <option value="-2">-2</option>
+                            <option value="-3">-3</option>
+                          </select>
+                        ) : null}
+                        {eventSetting.enabled ? (
+                          <select
+                            className={`notesTimelineEventSelect notesTimelineEvent-${eventImportance}`}
+                            value={eventImportance}
+                            aria-label={`${title}事件重要性`}
+                            title={`事件重要性 ${eventImportance}级`}
+                            draggable={false}
+                            onPointerDown={(event) => event.stopPropagation()}
+                            onMouseDown={(event) => event.stopPropagation()}
+                            onDragStart={(event) => {
+                              event.preventDefault();
+                              event.stopPropagation();
+                            }}
+                            onClick={(event) => event.stopPropagation()}
+                            onDoubleClick={(event) => event.stopPropagation()}
+                            onKeyDown={(event) => event.stopPropagation()}
+                            onChange={(event) => changeNoteEventImportance(note, event.target.value)}
+                          >
+                            <option value="3">3</option>
+                            <option value="2">2</option>
+                            <option value="1">1</option>
+                            <option value="0">0</option>
+                          </select>
+                        ) : null}
                       </div>
                       <span className="notesTimelineNoteMeta">
-                        <span className="notesTimelineNoteExpandGlyph" onClick={toggleRaw} title={rawExpanded ? '收起原文' : '展开原文'}>
-                          {rawExpanded ? '-' : '+'}
-                        </span>
                         <time dateTime={note.received_at || ''}>{formatNoteRecordTime(note, { date: false, seconds: false })}</time>
+                        {eventSetting.enabled ? (
+                          <button
+                            type="button"
+                            className="notesTimelineNoteEventAdd notesTimelineNoteEventAddActive"
+                            title={`事件 ${eventSetting.startDate}${eventSetting.endDate !== eventSetting.startDate ? ` 至 ${eventSetting.endDate}` : ''} · ${eventImportance}级`}
+                            aria-label={`查看${title}的事件设置`}
+                            draggable={false}
+                            onPointerDown={(event) => event.stopPropagation()}
+                            onMouseDown={(event) => event.stopPropagation()}
+                            onClick={(event) => {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              setSelectedTimelineCategoryId('');
+                              setSelectedId(note.id);
+                            }}
+                          >
+                            {eventImportance > 0 ? <i className={`notesTimelineNoteEventMarker-${eventImportance}`} aria-hidden="true" /> : null}
+                            {compactNoteEventDate(eventSetting)} · {eventImportance}级
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="notesTimelineNoteCompanyAdd"
+                          title="添加个股公司"
+                          aria-label={`为${title}添加个股公司`}
+                          draggable={false}
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onMouseDown={(event) => event.stopPropagation()}
+                          onClick={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            setNoteCompanyError('');
+                            setNoteCompanyRequest({ kind: 'company', note, parent: { label: title } });
+                          }}
+                        >
+                          ＋
+                        </button>
+                        {linkedCompanies.length ? (
+                          <button
+                            type="button"
+                            className={`notesTimelineNoteCompanyToggle ${companiesExpanded ? 'notesTimelineNoteCompanyToggleOpen' : ''}`}
+                            title={companiesExpanded ? '收起关联公司' : `展开 ${linkedCompanies.length} 家关联公司`}
+                            aria-label={companiesExpanded ? '收起关联公司' : '展开关联公司'}
+                            aria-expanded={companiesExpanded}
+                            draggable={false}
+                            onPointerDown={(event) => event.stopPropagation()}
+                            onMouseDown={(event) => event.stopPropagation()}
+                            onClick={(event) => {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              setExpandedNoteCompanyIds((current) => (
+                                current.includes(note.id)
+                                  ? current.filter((id) => id !== note.id)
+                                  : [note.id]
+                              ));
+                            }}
+                          >
+                            ▸
+                          </button>
+                        ) : null}
                       </span>
-                      {rawExpanded ? <p className="notesTimelineNoteRaw">{noteRawText(note)}</p> : null}
+                      {companiesExpanded ? (
+                        <div
+                          className="notesTimelineNoteCompanyPopover"
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onClick={(event) => event.stopPropagation()}
+                        >
+                          {linkedCompanies.map((company) => (
+                            <span key={company.id || company.ticker || company.name}>
+                              <b>{company.name}</b>
+                              <button
+                                type="button"
+                                className="notesTimelineNoteCompanyRemove"
+                                title={`删除 ${company.name}`}
+                                aria-label={`删除关联公司${company.name}`}
+                                draggable={false}
+                                onPointerDown={(event) => event.stopPropagation()}
+                                onMouseDown={(event) => event.stopPropagation()}
+                                onClick={(event) => {
+                                  event.preventDefault();
+                                  event.stopPropagation();
+                                  removeCompanyFromNote(note, company);
+                                }}
+                              >
+                                −
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
                     </div>
                       );
                     })()
                   ));
                   })}
-                  {days.map((day, dayIndex) => (row.notesByDay[day.key] || []).length ? (
+                  {row.collapsed ? null : days.map((day, dayIndex) => (row.notesByDay[day.key] || []).length ? (
                     <div
                       className="notesTimelineDayFooter"
                       key={`${row.id}:${day.key}:footer`}
@@ -5340,8 +8610,15 @@ function NotesPage({ searchTarget }) {
               </div>
             )}
           </div>
-        </div>
-        <div className="notesTimelineScrollControl">
+        <div
+          className="notesTimelineScrollControl"
+          style={{
+            left: `${notesScrollControlPosition.left}px`,
+            top: `${notesScrollControlPosition.top}px`,
+            width: `${notesScrollControlPosition.width}px`,
+            visibility: notesScrollControlPosition.visible ? 'visible' : 'hidden',
+          }}
+        >
           <div className="notesTimelineScrollSpacer" />
           <div className="timelineScrollTrack" ref={notesScrollTrackRef} onPointerDown={startNotesScrollTrackDrag}>
             <div
@@ -5364,10 +8641,92 @@ function NotesPage({ searchTarget }) {
             </div>
           </div>
         </div>
+        </div>
       </div>
       <aside className="noteDetailRail">
-        <div className="detailPanelTitle">笔记详情</div>
-        {selectedNote ? (
+        <div className="detailPanelTitle">{selectedTimelineCategory ? '分类详情' : selectedNote ? '笔记详情' : '笔记分析'}</div>
+        {selectedTimelineCategory ? (
+          <div className="notesCategoryDetail">
+            <span>{selectedTimelineCategory.custom ? '自定义分类' : '来源分类'}</span>
+            <InlineEditableText
+              as="h2"
+              value={selectedTimelineCategory.label}
+              title="双击原位修改分类名称"
+              onCommit={(label) => renameNotesTimelineCategory(selectedTimelineCategory, label)}
+            >
+              {selectedTimelineCategory.label}
+            </InlineEditableText>
+            <small>双击名称可修改</small>
+            <section className="notesCategoryCurveSettings" style={{ '--notes-category-color': selectedTimelineCategory.color }}>
+              <h3>分类显示</h3>
+              <label>
+                <span>{isRiskNoteCategory(selectedTimelineCategory.label) ? '风险主色（机会保持绿色）' : '分类与曲线颜色'}</span>
+                <input
+                  type="color"
+                  value={selectedTimelineCategory.color}
+                  onChange={(event) => setNotesTimelineCategoryColors((current) => ({
+                    ...current,
+                    [selectedTimelineCategory.id]: event.target.value,
+                  }))}
+                  aria-label={`${selectedTimelineCategory.label}颜色`}
+                />
+              </label>
+              <label>
+                <span>曲线线型</span>
+                <select
+                  value={selectedTimelineCategory.lineStyle}
+                  onChange={(event) => setNotesTimelineCategoryLineStyles((current) => ({
+                    ...current,
+                    [selectedTimelineCategory.id]: normalizedCurveLineStyle(event.target.value),
+                  }))}
+                  aria-label={`${selectedTimelineCategory.label}曲线线型`}
+                >
+                  {CURVE_LINE_STYLES.map((style) => <option key={style.id} value={style.id}>{style.label}</option>)}
+                </select>
+              </label>
+              <label className="notesCategoryCurveToggle">
+                <span>
+                  <b>添加时间轴曲线</b>
+                  <small>开启后，该分类笔记可设置起止日期和重要性</small>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={selectedTimelineCategory.curveEnabled}
+                  onChange={(event) => {
+                    const enabled = event.target.checked;
+                    setNotesTimelineCategoryCurves((current) => ({
+                      ...current,
+                      [selectedTimelineCategory.id]: enabled,
+                    }));
+                  }}
+                />
+              </label>
+            </section>
+            <dl>
+              <div>
+                <dt>分类类型</dt>
+                <dd>{selectedTimelineCategory.custom ? '手动创建' : '系统来源'}</dd>
+              </div>
+              <div>
+                <dt>分类说明</dt>
+                <dd>{selectedTimelineCategory.muted}</dd>
+              </div>
+              <div>
+                <dt>本月笔记</dt>
+                <dd>{selectedTimelineCategory.notes.length}</dd>
+              </div>
+              <div>
+                <dt>当前范围</dt>
+                <dd>{selectedTimelineCategory.visibleNotes.length}</dd>
+              </div>
+              <div>
+                <dt>显示状态</dt>
+                <dd>{selectedTimelineCategory.collapsed ? '已折叠' : '已展开'}</dd>
+              </div>
+            </dl>
+            <p>可将笔记拖到左侧分类名称上完成归类。</p>
+          </div>
+        ) : selectedNote ? (
           <>
             <div className="noteDetailHeader">
               <span>{selectedNote.source}</span>
@@ -5389,48 +8748,388 @@ function NotesPage({ searchTarget }) {
               </button>
               <button type="button" onClick={archiveSelectedNote} disabled={savingNoteId === selectedNote.id}>归档</button>
               <button type="button" onClick={deleteSelectedNote}>删除</button>
+              {!selectedNoteEventSetting.enabled ? (
+                <button type="button" className="noteDetailAddEvent" onClick={() => addNoteEvent(selectedNote)}>＋ 添加事件</button>
+              ) : null}
             </div>
-            <div className="noteEditGrid">
-              <label>
-                <span>日期</span>
-                <input
-                  type="date"
-                  value={selectedNote.note_date || ''}
-                  onChange={(event) => setSelectedNote((current) => ({ ...current, note_date: event.target.value }))}
-                  onBlur={(event) => patchSelectedNote({ note_date: event.target.value }).catch(() => {})}
-                />
-              </label>
-              <label>
-                <span>状态</span>
-                <select
-                  value={selectedNote.status || 'raw_imported'}
-                  onChange={(event) => patchSelectedNote({ status: event.target.value }).catch(() => {})}
-                >
-                  <option value="raw_imported">新入库</option>
-                  <option value="processed">已处理</option>
-                  <option value="useful">有用</option>
-                  <option value="later">稍后</option>
-                  <option value="archived">归档</option>
-                  <option value="ignored">忽略</option>
-                </select>
-              </label>
-              <label>
-                <span>分级</span>
-                <select
-                  className={`notePrioritySelect priority-${notePriorityLevel(selectedNote)}`}
-                  value={notePriorityLevel(selectedNote)}
-                  onChange={(event) => patchSelectedNote({ priority: importanceLabel(event.target.value) }).catch(() => {})}
-                >
-                  {IMPORTANCE_LEVELS.map((level) => (
-                    <option key={level.id} value={level.id}>{level.label}</option>
-                  ))}
-                </select>
-              </label>
-              <label className="noteEditGridWide">
-                <span>详细记录时间</span>
-                <input value={formatNoteRecordTime(selectedNote)} readOnly />
-              </label>
-            </div>
+            <section className="noteDetailGroup noteDetailGroupBasic">
+              <h3>基础信息</h3>
+              <div className="noteEditGrid">
+                <label>
+                  <span>日期</span>
+                  <input type="date" value={selectedNote.note_date || ''} onChange={(event) => setSelectedNote((current) => ({ ...current, note_date: event.target.value }))} onBlur={(event) => patchSelectedNote({ note_date: event.target.value }).catch(() => {})} />
+                </label>
+                <label>
+                  <span>状态</span>
+                  <select value={selectedNote.status || 'raw_imported'} onChange={(event) => patchSelectedNote({ status: event.target.value }).catch(() => {})}>
+                    <option value="raw_imported">新入库</option>
+                    <option value="processed">已处理</option>
+                    <option value="useful">有用</option>
+                    <option value="later">稍后</option>
+                    <option value="archived">归档</option>
+                    <option value="ignored">忽略</option>
+                  </select>
+                </label>
+                <label>
+                  <span>分级</span>
+                  <select className={`notePrioritySelect priority-${notePriorityLevel(selectedNote)}`} value={notePriorityLevel(selectedNote)} onChange={(event) => patchSelectedNote({ priority: importanceLabel(event.target.value) }).catch(() => {})}>
+                    {IMPORTANCE_LEVELS.map((level) => <option key={level.id} value={level.id}>{level.label}</option>)}
+                  </select>
+                </label>
+                <label className="noteEditGridWide">
+                  <span>详细记录时间</span>
+                  <input value={formatNoteRecordTime(selectedNote)} readOnly />
+                </label>
+              </div>
+            </section>
+            {selectedLinkedCompanies.length ? (
+              <section className="noteDetailGroup noteDetailGroupCompanies">
+                <h3>关联个股公司 <span>{selectedLinkedCompanies.length}</span></h3>
+                <div className="noteLinkedCompanyList">
+                  {selectedLinkedCompanies.map((company) => {
+                    const companyMeta = [company.board || company.exchange, company.industry].filter(Boolean).join(' · ')
+                      || importanceLabel(company.importance || 'p3');
+                    return (
+                      <article key={company.id || company.ticker || company.name} title={`${company.name} · ${companyMeta}`}>
+                        <b>{company.name}</b>
+                        <small>{companyMeta}</small>
+                      </article>
+                    );
+                  })}
+                </div>
+              </section>
+            ) : null}
+            <section
+              className={`noteDetailGroup noteDetailGroupCustomCurve ${selectedNoteCustomCurve.enabled ? 'noteDetailGroupCustomCurveEnabled' : ''}`}
+              style={{ '--custom-curve-color': selectedNoteCustomCurve.color }}
+            >
+              <div className="noteCustomCurveHeader">
+                <span>
+                  <h3>自定义曲线</h3>
+                  <small>{selectedNoteCustomCurve.enabled
+                    ? selectedNoteCustomCurve.points.length < 2
+                      ? '双击节点或图中虚线添加第二个节点'
+                      : '双击曲线添加节点，拖拽节点调整走势'
+                    : '关闭仅隐藏曲线，已设置的颜色和节点会保留'}</small>
+                </span>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={selectedNoteCustomCurve.enabled}
+                    onChange={(event) => toggleSelectedNoteCustomCurve(event.target.checked)}
+                  />
+                  <span>{selectedNoteCustomCurve.enabled ? '自定义' : '原曲线'}</span>
+                </label>
+              </div>
+              {selectedNoteCustomCurve.enabled ? (
+                <>
+                  <div className="noteCustomCurveToolbar">
+                    <div className="noteCustomCurveStyleControls">
+                      <label>
+                        <span>曲线颜色</span>
+                        <input
+                          type="color"
+                          value={selectedNoteCustomCurve.color}
+                          onChange={(event) => patchSelectedNoteCustomCurve({ color: event.target.value })}
+                        />
+                      </label>
+                      <label>
+                        <span>线型</span>
+                        <select
+                          value={selectedNoteCustomCurve.lineStyle}
+                          onChange={(event) => patchSelectedNoteCustomCurve({ lineStyle: normalizedCurveLineStyle(event.target.value) })}
+                        >
+                          {CURVE_LINE_STYLES.map((style) => <option key={style.id} value={style.id}>{style.label}</option>)}
+                        </select>
+                      </label>
+                    </div>
+                    <div className="noteCustomCurveToolbarActions">
+                      <span>{selectedNoteCustomCurve.points.length} 个节点</span>
+                      <button type="button" onClick={addSelectedCustomCurvePoint}>+ 添加节点</button>
+                    </div>
+                  </div>
+                  {selectedNoteCustomCurvePoint ? (
+                    <div className="noteCustomCurveNodeDetail">
+                      <div className="noteCustomCurveNodeTitle">
+                        <b>节点详情</b>
+                        <button type="button" onClick={deleteSelectedCustomCurveNode}>删除节点</button>
+                      </div>
+                      <div className="noteEditGrid">
+                        <label>
+                          <span>节点日期</span>
+                          <input
+                            type="date"
+                            value={selectedNoteCustomCurvePoint.date}
+                            onChange={(event) => updateCustomCurvePoint(
+                              selectedNote.id,
+                              selectedNoteCustomCurvePoint.id,
+                              { date: event.target.value },
+                              true,
+                            )}
+                          />
+                        </label>
+                        <label>
+                          <span>曲线值</span>
+                          <input
+                            type="number"
+                            min="-6"
+                            max="6"
+                            step="0.1"
+                            value={selectedNoteCustomCurvePoint.value}
+                            onChange={(event) => updateCustomCurvePoint(
+                              selectedNote.id,
+                              selectedNoteCustomCurvePoint.id,
+                              { value: Math.max(-6, Math.min(6, Number(event.target.value) || 0)) },
+                              true,
+                            )}
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="noteCustomCurveHint">点击图中的节点后，可在这里精确设置节点日期和曲线值。</p>
+                  )}
+                </>
+              ) : null}
+            </section>
+            {selectedCategoryCurveSetting ? (
+              <section
+                className="noteDetailGroup noteDetailGroupCategoryCurve"
+                style={{ '--notes-category-color': selectedNoteTimelineCategory.color }}
+              >
+                <h3>{selectedNoteTimelineCategory.label}曲线</h3>
+                <div className="noteEditGrid">
+                  <label>
+                    <span>起始日期</span>
+                    <input
+                      type="date"
+                      value={selectedCategoryCurveSetting.start_date}
+                      onChange={(event) => {
+                        const startDate = event.target.value;
+                        const endDate = selectedCategoryCurveSetting.end_date >= startDate
+                          ? selectedCategoryCurveSetting.end_date
+                          : startDate;
+                        patchSelectedNoteCategoryCurve({ start_date: startDate, end_date: endDate }).catch(() => {});
+                      }}
+                    />
+                  </label>
+                  <label>
+                    <span>结束日期</span>
+                    <input
+                      type="date"
+                      min={selectedCategoryCurveSetting.start_date}
+                      value={selectedCategoryCurveSetting.end_date}
+                      onChange={(event) => patchSelectedNoteCategoryCurve({
+                        end_date: event.target.value >= selectedCategoryCurveSetting.start_date
+                          ? event.target.value
+                          : selectedCategoryCurveSetting.start_date,
+                      }).catch(() => {})}
+                    />
+                  </label>
+                  <label className="noteEditGridWide">
+                    <span>重要性</span>
+                    <select
+                      value={selectedCategoryCurveSetting.importance}
+                      onChange={(event) => patchSelectedNoteCategoryCurve({
+                        importance: Math.max(0, Math.min(3, Number(event.target.value) || 0)),
+                      }).catch(() => {})}
+                    >
+                      <option value="0">未计入曲线</option>
+                      <option value="1">1级</option>
+                      <option value="2">2级</option>
+                      <option value="3">3级</option>
+                    </select>
+                  </label>
+                </div>
+              </section>
+            ) : null}
+            {selectedNoteIsRiskCategory ? (
+              <section className={`noteDetailGroup noteDetailGroupRisk ${noteRiskLevel(selectedNote.id, notesRiskLevels) < 0 ? 'noteDetailGroupOpportunity' : ''}`}>
+                <h3>风险与机会设置</h3>
+                <div className="noteEditGrid">
+                  <label className="noteEditGridWide">
+                    <span>风险/机会系数</span>
+                    <select
+                      value={noteRiskLevel(selectedNote.id, notesRiskLevels)}
+                      onChange={(event) => changeNoteRiskLevel(selectedNote.id, event.target.value)}
+                    >
+                      <option value="3">+3 高风险</option>
+                      <option value="2">+2 中风险</option>
+                      <option value="1">+1 低风险</option>
+                      <option value="0">0</option>
+                      <option value="-1">-1 低机会</option>
+                      <option value="-2">-2 中机会</option>
+                      <option value="-3">-3 高机会</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>起始日期</span>
+                    <input
+                      type="date"
+                      value={notesRiskRanges[selectedNote.id]?.start || noteDateKey(selectedNote) || ''}
+                      onChange={(event) => {
+                        const nextStart = event.target.value;
+                        const currentStart = notesRiskRanges[selectedNote.id]?.start || noteDateKey(selectedNote) || nextStart;
+                        const currentEnd = notesRiskRanges[selectedNote.id]?.end || currentStart;
+                        const spanDays = Math.max(0, diffDays(currentStart, currentEnd));
+                        setNotesRiskRanges((current) => ({
+                          ...current,
+                          [selectedNote.id]: { start: nextStart, end: addDays(nextStart, spanDays) },
+                        }));
+                        riskDateSyncRef.current.add(selectedNote.id);
+                        patchSelectedNote({ note_date: nextStart }).catch(() => {});
+                      }}
+                    />
+                  </label>
+                  <label>
+                    <span>结束日期</span>
+                    <input
+                      type="date"
+                      min={notesRiskRanges[selectedNote.id]?.start || noteDateKey(selectedNote) || ''}
+                      value={notesRiskRanges[selectedNote.id]?.end || notesRiskRanges[selectedNote.id]?.start || noteDateKey(selectedNote) || ''}
+                      onChange={(event) => {
+                        const start = notesRiskRanges[selectedNote.id]?.start || noteDateKey(selectedNote) || '';
+                        const end = event.target.value >= start ? event.target.value : start;
+                        setNotesRiskRanges((current) => ({ ...current, [selectedNote.id]: { start, end } }));
+                        riskDateSyncRef.current.add(selectedNote.id);
+                      }}
+                    />
+                  </label>
+                </div>
+              </section>
+            ) : null}
+            {selectedNoteEventSetting.enabled ? (
+            <section className="noteDetailGroup noteDetailGroupEvent">
+              <div className="noteDetailGroupHeader">
+                <h3>事件设置</h3>
+                <button type="button" onClick={() => removeNoteEvent(selectedNote)}>移除事件</button>
+              </div>
+              <div className="noteEditGrid">
+                <label>
+                  <span>事件起始日期</span>
+                  <input
+                    type="date"
+                    value={selectedNoteEventSetting.startDate}
+                    onChange={(event) => {
+                      const eventStartDate = event.target.value;
+                      const eventEndDate = selectedNoteEventSetting.endDate >= eventStartDate
+                        ? selectedNoteEventSetting.endDate
+                        : eventStartDate;
+                      patchNoteEvent(selectedNote, { event_start_date: eventStartDate, event_end_date: eventEndDate });
+                    }}
+                  />
+                </label>
+                <label>
+                  <span>事件结束日期</span>
+                  <input
+                    type="date"
+                    min={selectedNoteEventSetting.startDate}
+                    value={selectedNoteEventSetting.endDate}
+                    onChange={(event) => {
+                      const eventStartDate = selectedNoteEventSetting.startDate;
+                      const eventEndDate = event.target.value >= eventStartDate ? event.target.value : eventStartDate;
+                      patchNoteEvent(selectedNote, { event_end_date: eventEndDate });
+                    }}
+                  />
+                </label>
+                <label>
+                  <span>事件重要性</span>
+                  <select
+                    value={selectedNoteEventSetting.importance}
+                    onChange={(event) => changeNoteEventImportance(selectedNote, event.target.value)}
+                  >
+                    <option value="0">0级</option>
+                    <option value="1">1级</option>
+                    <option value="2">2级</option>
+                    <option value="3">3级</option>
+                  </select>
+                </label>
+              </div>
+            </section>
+            ) : null}
+            {selectedNoteIsCycleCategory ? (
+            <section className="noteDetailGroup noteDetailGroupCycle">
+              <h3>产业链周期</h3>
+              <div className="noteEditGrid">
+                <label className="noteEditGridWide">
+                  <span>周期名称</span>
+                  <input
+                    list="industry-cycle-name-options"
+                    value={selectedNote.metadata?.cycle_name || ''}
+                    placeholder="搜索产业环节、细分内容或公司"
+                    onChange={(event) => {
+                      const cycleName = event.target.value;
+                      setSelectedNote((current) => ({ ...current, metadata: { ...(current?.metadata || {}), cycle_name: cycleName } }));
+                    }}
+                    onBlur={(event) => patchSelectedNote({ metadata: { cycle_name: event.target.value } }).catch(() => {})}
+                  />
+                  <datalist id="industry-cycle-name-options">
+                    {industryCycleOptions.map((option) => (
+                      <option key={`${option.kind}:${option.path}`} value={option.label}>{option.kind} · {option.path}</option>
+                    ))}
+                  </datalist>
+                </label>
+                <label>
+                  <span>周期起始日期</span>
+                  <input
+                    type="date"
+                    value={selectedNote.metadata?.cycle_start_date || noteDateKey(selectedNote) || ''}
+                    onChange={(event) => {
+                      const cycleStartDate = event.target.value;
+                      const savedEndDate = selectedNote.metadata?.cycle_end_date || selectedNote.metadata?.cycle_start_date || noteDateKey(selectedNote) || '';
+                      const cycleEndDate = savedEndDate >= cycleStartDate ? savedEndDate : cycleStartDate;
+                      setSelectedNote((current) => ({ ...current, metadata: { ...(current?.metadata || {}), cycle_start_date: cycleStartDate, cycle_end_date: cycleEndDate } }));
+                      patchSelectedNote({ metadata: { cycle_start_date: cycleStartDate, cycle_end_date: cycleEndDate } }).catch(() => {});
+                    }}
+                  />
+                </label>
+                <label>
+                  <span>周期结束日期</span>
+                  <input
+                    type="date"
+                    min={selectedNote.metadata?.cycle_start_date || noteDateKey(selectedNote) || ''}
+                    value={selectedNote.metadata?.cycle_end_date || selectedNote.metadata?.cycle_start_date || noteDateKey(selectedNote) || ''}
+                    onChange={(event) => {
+                      const cycleStartDate = selectedNote.metadata?.cycle_start_date || noteDateKey(selectedNote) || '';
+                      const cycleEndDate = event.target.value >= cycleStartDate ? event.target.value : cycleStartDate;
+                      setSelectedNote((current) => ({ ...current, metadata: { ...(current?.metadata || {}), cycle_end_date: cycleEndDate } }));
+                      patchSelectedNote({ metadata: { cycle_end_date: cycleEndDate } }).catch(() => {});
+                    }}
+                  />
+                </label>
+                <label>
+                  <span>周期分级</span>
+                  <select
+                    value={Number(selectedNote.metadata?.cycle_level) || 0}
+                    onChange={(event) => {
+                      const cycleLevel = Math.max(0, Math.min(3, Number(event.target.value) || 0));
+                      const cycleStartDate = selectedNote.metadata?.cycle_start_date || noteDateKey(selectedNote) || '';
+                      const cycleEndDate = selectedNote.metadata?.cycle_end_date && selectedNote.metadata.cycle_end_date >= cycleStartDate
+                        ? selectedNote.metadata.cycle_end_date
+                        : cycleStartDate;
+                      setSelectedNote((current) => ({
+                        ...current,
+                        metadata: {
+                          ...(current?.metadata || {}),
+                          cycle_start_date: cycleStartDate,
+                          cycle_end_date: cycleEndDate,
+                          cycle_level: cycleLevel,
+                        },
+                      }));
+                      patchSelectedNote({
+                        metadata: { cycle_start_date: cycleStartDate, cycle_end_date: cycleEndDate, cycle_level: cycleLevel },
+                      }).catch(() => {});
+                    }}
+                  >
+                    <option value="0">未设置</option>
+                    <option value="1">1级</option>
+                    <option value="2">2级</option>
+                    <option value="3">3级</option>
+                  </select>
+                </label>
+              </div>
+            </section>
+            ) : null}
             {ai ? (
               <details className="noteDetailSection noteAiPanel" open>
                 <summary className="noteAiPanelHead">
@@ -5480,33 +9179,118 @@ function NotesPage({ searchTarget }) {
                 </div>
               </section>
             ) : null}
-            {actions.length ? (
-              <section className="noteDetailSection">
-                <h3>待验证</h3>
-                {actions.map((item) => <p key={item}><HighlightText text={item} query={activeNoteSearchQuery} /></p>)}
-              </section>
-            ) : null}
-            {links.length ? (
-              <section className="noteDetailSection">
-                <h3>关联图谱</h3>
-                {links.map((link) => <p key={link.id}>{link.node_label || link.node_id}<small>{link.node_type}</small></p>)}
-              </section>
-            ) : null}
-            <details className="noteDetailSection noteRawDetails">
+            <details className="noteDetailSection noteRawDetails" open>
               <summary>原文</summary>
-              <textarea
+              <AutoGrowingTextarea
                 className="noteRawEditor"
                 value={selectedNote.raw_text || ''}
-                onChange={(event) => setSelectedNote((current) => ({ ...current, raw_text: event.target.value }))}
-                onBlur={(event) => patchSelectedNote({ raw_text: event.target.value, ai_status: 'pending' }).catch(() => {})}
-                rows={7}
+                onChange={(event) => updateSelectedRawText(event.target.value)}
+                onBlur={(event) => saveRawText(selectedNote.id, event.target.value, true).catch(() => {})}
+                rows={1}
               />
             </details>
           </>
         ) : (
-          <div className="detailEmpty">选择一条笔记</div>
+          <div className="notesOverviewPanel">
+            <header className="notesOverviewHeader">
+              <div>
+                <span>DeepSeek 全库分析</span>
+                <b>{notesOverview?.current_note_count ?? notesOverview?.note_count ?? notes.length} 条笔记</b>
+              </div>
+              <button type="button" onClick={analyzeNotesOverview} disabled={notesOverviewLoading || !notes.length}>
+                {notesOverviewLoading ? '分析中…' : notesOverview?.analysis ? '重新分析' : '开始分析'}
+              </button>
+            </header>
+            {notesOverview?.stale && notesOverview?.analysis ? <p className="notesOverviewStale">笔记有更新，当前展示上次分析结果。</p> : null}
+            {notesOverviewError ? <p className="notesOverviewError">{notesOverviewError}</p> : null}
+            {notesOverviewLoading && !notesOverview?.analysis ? <div className="detailEmpty">正在整体分类和分析笔记，请稍候…</div> : null}
+            {notesOverview?.analysis ? (
+              <>
+                <details className="notesOverviewSummary" open>
+                  <summary className="notesOverviewSectionHead">整体判断</summary>
+                  <p>{notesOverview.analysis.summary || '暂无整体判断'}</p>
+                </details>
+                <details className="notesOverviewSection" open>
+                  <summary className="notesOverviewSectionHead">主题分类</summary>
+                  <div className="notesOverviewCategories">
+                    {(notesOverview.analysis.categories || []).map((category) => (
+                      <details className={`notesOverviewCategory ${overviewLabelDropTarget === category.name ? 'notesOverviewCategoryDropTarget' : ''}`} key={category.name} open>
+                        <summary
+                          onDragOver={(event) => {
+                            if (!draggingOverviewLabel || draggingOverviewLabel.sourceCategory === category.name) return;
+                            event.preventDefault();
+                            event.dataTransfer.dropEffect = 'move';
+                            setOverviewLabelDropTarget(category.name);
+                          }}
+                          onDragLeave={() => setOverviewLabelDropTarget((current) => (current === category.name ? '' : current))}
+                          onDrop={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            if (draggingOverviewLabel) {
+                              moveOverviewLabel(draggingOverviewLabel.label, draggingOverviewLabel.sourceCategory, category.name);
+                            }
+                            setDraggingOverviewLabel(null);
+                            setOverviewLabelDropTarget('');
+                          }}
+                        ><b>{category.name}</b><span>{category.count || 0}</span></summary>
+                        <p>{category.summary}</p>
+                        {category.representative_notes?.length ? (
+                          <div className="notesOverviewLabels">
+                            {category.representative_notes.map((label) => (
+                              <span
+                                draggable
+                                key={label}
+                                className={draggingOverviewLabel?.label === label ? 'notesOverviewLabelDragging' : ''}
+                                title="拖到其他分类表头"
+                                onDragStart={(event) => {
+                                  event.stopPropagation();
+                                  event.dataTransfer.effectAllowed = 'move';
+                                  event.dataTransfer.setData('text/plain', label);
+                                  setDraggingOverviewLabel({ label, sourceCategory: category.name });
+                                }}
+                                onDragEnd={() => {
+                                  setDraggingOverviewLabel(null);
+                                  setOverviewLabelDropTarget('');
+                                }}
+                              >{label}</span>
+                            ))}
+                          </div>
+                        ) : null}
+                      </details>
+                    ))}
+                  </div>
+                </details>
+                {[
+                  ['跨笔记洞察', notesOverview.analysis.key_insights, 'insight'],
+                  ['机会', notesOverview.analysis.opportunities, 'opportunity'],
+                  ['风险与冲突', notesOverview.analysis.risks, 'risk'],
+                  ['下一步验证', notesOverview.analysis.action_items, 'action'],
+                ].map(([title, items, tone]) => items?.length ? (
+                  <details className={`notesOverviewSection notesOverviewSection-${tone}`} key={title} open>
+                    <summary className="notesOverviewSectionHead">{title}</summary>
+                    <ul>{items.map((item, index) => <li key={`${title}:${index}`}>{item}</li>)}</ul>
+                  </details>
+                ) : null)}
+                <footer className="notesOverviewMeta">
+                  {notesOverview.created_at ? `分析于 ${new Date(notesOverview.created_at).toLocaleString('zh-CN')}` : 'DeepSeek 分析快照'}
+                </footer>
+              </>
+            ) : !notesOverviewLoading ? <div className="detailEmpty">暂无整体分析结果</div> : null}
+          </div>
         )}
       </aside>
+      <AddDialog
+        request={noteCompanyRequest}
+        lanes={[]}
+        saving={savingNoteCompany}
+        error={noteCompanyError}
+        onClose={() => {
+          if (savingNoteCompany) return;
+          setNoteCompanyRequest(null);
+          setNoteCompanyError('');
+        }}
+        onSubmit={addCompanyToNote}
+      />
     </section>
   );
 }
@@ -5519,6 +9303,28 @@ function investmentNewsTitle(note) {
 
 function investmentNewsGeneratedAt(note) {
   return String(note?.metadata?.generated_at || note?.received_at || note?.note_date || '').trim();
+}
+
+function investmentDigestAsNote(digest) {
+  const sourceItems = Array.isArray(digest?.source_items) ? digest.source_items : [];
+  return {
+    id: digest.id,
+    source: INVESTMENT_NEWS_SOURCE,
+    raw_text: digest.digest_text || '',
+    normalized_text: digest.digest_text || '',
+    note_date: digest.digest_date || '',
+    received_at: digest.generated_at || digest.updated_at || '',
+    priority: 'P3',
+    title: digest.industry_name || digest.industry_key || 'Investment News',
+    summary: '',
+    metadata: {
+      ...(digest.metadata || {}),
+      industry_key: digest.industry_key || '',
+      industry_name: digest.industry_name || '',
+      generated_at: digest.generated_at || '',
+      source_items: sourceItems,
+    },
+  };
 }
 
 function investmentNewsPoints(note) {
@@ -5646,8 +9452,7 @@ function matchInvestmentSourceItem(note, point) {
 }
 
 function isInvestmentNewsNote(note) {
-  return INVESTMENT_NEWS_SOURCES.includes(note?.source)
-    || String(note?.raw_text || '').startsWith('Investment News 今日要点');
+  return note?.source === INVESTMENT_NEWS_SOURCE;
 }
 
 function investmentNewsRank(note) {
@@ -5730,8 +9535,25 @@ function frontierItemFromInvestmentNews(note) {
 
 const FRONTIER_STATUSES = ['待验证', '跟踪中', '已吸收'];
 const FRONTIER_PRIORITIES = ['P0', 'P1', 'P2', 'P3'];
+const FRONTIER_WORKSPACE_TABS = [
+  { id: 'frontier', label: '前沿信息' },
+  { id: 'workspace-2', label: '标签 2' },
+  { id: 'workspace-3', label: '标签 3' },
+];
+
+function readFrontierTabLabels() {
+  if (typeof window === 'undefined') return {};
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(FRONTIER_TAB_LABELS_STORAGE_KEY) || '{}');
+    return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+  } catch {
+    return {};
+  }
+}
 
 function FrontierInfoPage({ graph }) {
+  const [activeFrontierTab, setActiveFrontierTab] = useState('frontier');
+  const [frontierTabLabels, setFrontierTabLabels] = useState(readFrontierTabLabels);
   const frontierPageRef = useRef(null);
   const [frontierPanelWidth, setFrontierPanelWidth] = useState(readFrontierPanelWidth);
   const [collapsedFrontierCards, setCollapsedFrontierCards] = useState(readFrontierCardCollapseState);
@@ -5847,11 +9669,11 @@ function FrontierInfoPage({ graph }) {
     setInvestmentNewsLoading(true);
     setInvestmentNewsError('');
     Promise.all([
-      api(`/api/notes?source=${encodeURIComponent(INVESTMENT_NEWS_SOURCES.join(','))}&limit=80`, { cache: 'no-store' }),
+      api('/api/investment-news/digests?limit=80', { cache: 'no-store' }),
       api('/api/investment-news/push-status', { cache: 'no-store' }).catch(() => null),
     ])
       .then(([payload, pushPayload]) => {
-        setInvestmentNotes(Array.isArray(payload.notes) ? payload.notes : []);
+        setInvestmentNotes(Array.isArray(payload.digests) ? payload.digests.map(investmentDigestAsNote) : []);
         if (pushPayload?.ok) setInvestmentPushStatus(pushPayload.status);
       })
       .catch((err) => setInvestmentNewsError(err.message || 'Investment News 加载失败'))
@@ -5994,10 +9816,51 @@ function FrontierInfoPage({ graph }) {
   const selectedAnalysisPayload = selectedInvestmentNews?.key ? investmentItemAnalysis[selectedInvestmentNews.key] : null;
   const selectedAnalysis = selectedAnalysisPayload?.analysis || null;
   const selectedArticle = selectedAnalysisPayload?.item || null;
+  const renameFrontierTab = (tabId, value) => {
+    const label = String(value || '').trim();
+    if (!label) return;
+    setFrontierTabLabels((current) => {
+      const next = { ...current, [tabId]: label };
+      window.localStorage.setItem(FRONTIER_TAB_LABELS_STORAGE_KEY, JSON.stringify(next));
+      return next;
+    });
+  };
 
   return (
-    <section className="simplePage">
-      <div className="frontierWorkspace">
+    <section className="simplePage frontierTabbedPage">
+      <nav className="frontierTabRail" aria-label="前沿信息标签页" role="tablist" aria-orientation="vertical">
+        {FRONTIER_WORKSPACE_TABS.map((tab) => {
+          const label = frontierTabLabels[tab.id] || tab.label;
+          return (
+            <div
+              className={`frontierTabItem ${activeFrontierTab === tab.id ? 'frontierTabActive' : ''}`}
+              role="tab"
+              tabIndex={activeFrontierTab === tab.id ? 0 : -1}
+              aria-selected={activeFrontierTab === tab.id}
+              key={tab.id}
+              onClick={() => setActiveFrontierTab(tab.id)}
+              onKeyDown={(event) => {
+                if (event.target !== event.currentTarget) return;
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                event.preventDefault();
+                setActiveFrontierTab(tab.id);
+              }}
+            >
+              <InlineEditableText
+                className="frontierTabLabel"
+                value={label}
+                title="双击修改标签名称"
+                onCommit={(nextLabel) => renameFrontierTab(tab.id, nextLabel)}
+              >
+                {label}
+              </InlineEditableText>
+            </div>
+          );
+        })}
+      </nav>
+      <div className="frontierTabViewport">
+        {activeFrontierTab === 'frontier' ? (
+          <div className="frontierWorkspace">
         <div
           className="simpleBoard frontierPageBoard"
           ref={frontierPageRef}
@@ -6006,7 +9869,7 @@ function FrontierInfoPage({ graph }) {
           <section className="simpleListPanel frontierInvestmentPanel">
             <div className="panelHead frontierInvestmentHead">
               <div>
-                <b>Investment News 今日要点</b>
+                <b>Investment News</b>
                 <small>资讯雷达同步 · 公开 RSS + DeepSeek 提炼</small>
               </div>
               <div className="frontierInvestmentActions">
@@ -6125,14 +9988,14 @@ function FrontierInfoPage({ graph }) {
                 })}
               </div>
             ) : (
-              <div className="emptyState">暂无 Investment News 今日要点</div>
+              <div className="emptyState">暂无 Investment News</div>
             )}
           </section>
           <div
             className="frontierResizeHandle"
             role="separator"
             aria-orientation="vertical"
-            aria-label="调整今日要点宽度"
+            aria-label="调整资讯列表宽度"
             onPointerDown={startFrontierResize}
           />
         </div>
@@ -6231,7 +10094,505 @@ function FrontierInfoPage({ graph }) {
             <div className="emptyState">选择一条信息</div>
           )}
         </aside>
+          </div>
+        ) : (
+          <section className="frontierTabEmpty">
+            <b>{frontierTabLabels[activeFrontierTab] || FRONTIER_WORKSPACE_TABS.find((tab) => tab.id === activeFrontierTab)?.label}</b>
+            <span>此标签页待配置</span>
+          </section>
+        )}
       </div>
+    </section>
+  );
+}
+
+const REVIEW_STORAGE_KEY = 'ai-research-review-entries-v1';
+const REVIEW_STRATEGY_WIDTH_STORAGE_KEY = 'ai-research-review-strategy-width-v1';
+const REVIEW_PROBLEMS_WIDTH_STORAGE_KEY = 'ai-research-review-problems-width-v1';
+const REVIEW_FIELDS = [
+  { id: 'market', label: '市场与主线', placeholder: '本周的市场主线、情绪与关键变化…' },
+  { id: 'decisions', label: '判断与动作', placeholder: '本周做对了什么，哪些判断得到验证…' },
+  { id: 'mistakes', label: '偏差与风险', placeholder: '本周的遗漏、误判、执行偏差与新增风险…' },
+  { id: 'tomorrow', label: '下周计划', placeholder: '下周要验证的假设、跟踪对象与具体动作…' },
+];
+
+function reviewWeekKey(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date).reduce((result, part) => ({ ...result, [part.type]: part.value }), {});
+  const calendarDate = new Date(Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day)));
+  const day = calendarDate.getUTCDay() || 7;
+  calendarDate.setUTCDate(calendarDate.getUTCDate() + 4 - day);
+  const weekYear = calendarDate.getUTCFullYear();
+  const yearStart = new Date(Date.UTC(weekYear, 0, 1));
+  const week = Math.ceil((((calendarDate - yearStart) / 86400000) + 1) / 7);
+  return `${weekYear}-W${String(week).padStart(2, '0')}`;
+}
+
+function reviewWeekRange(weekKey) {
+  const match = /^(\d{4})-W(\d{2})$/.exec(weekKey || '');
+  if (!match) return weekKey;
+  const year = Number(match[1]);
+  const week = Number(match[2]);
+  const januaryFourth = new Date(Date.UTC(year, 0, 4));
+  const monday = new Date(januaryFourth);
+  monday.setUTCDate(januaryFourth.getUTCDate() - ((januaryFourth.getUTCDay() || 7) - 1) + ((week - 1) * 7));
+  const sunday = new Date(monday);
+  sunday.setUTCDate(monday.getUTCDate() + 6);
+  const format = (value) => `${value.getUTCMonth() + 1}月${value.getUTCDate()}日`;
+  return `${format(monday)}–${format(sunday)}`;
+}
+
+function shiftReviewWeek(weekKey, offset) {
+  const match = /^(\d{4})-W(\d{2})$/.exec(weekKey || '');
+  if (!match) return reviewWeekKey();
+  const year = Number(match[1]);
+  const week = Number(match[2]);
+  const januaryFourth = new Date(Date.UTC(year, 0, 4));
+  const monday = new Date(januaryFourth);
+  monday.setUTCDate(januaryFourth.getUTCDate() - ((januaryFourth.getUTCDay() || 7) - 1) + ((week - 1 + offset) * 7));
+  return reviewWeekKey(monday);
+}
+
+function escapeReviewHtml(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;')
+    .replace(/\r?\n/g, '<br>');
+}
+
+function readReviewEntries() {
+  if (typeof window === 'undefined') return {};
+  try {
+    const value = JSON.parse(window.localStorage.getItem(REVIEW_STORAGE_KEY) || '{}');
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+    if (!value.__meta?.weeklyReviewMigrated) {
+      Object.keys(value).filter((key) => /^\d{4}-\d{2}-\d{2}$/.test(key)).sort().forEach((dateKey) => {
+        const weekStorageKey = `week:${reviewWeekKey(new Date(`${dateKey}T12:00:00+08:00`))}`;
+        const dailyEntry = value[dateKey] || {};
+        const weeklyEntry = value[weekStorageKey] || {};
+        REVIEW_FIELDS.forEach((field) => {
+          const dailyText = String(dailyEntry[field.id] || '').trim();
+          if (!dailyText) return;
+          const datedText = `${dateKey}\n${dailyText}`;
+          if (!String(weeklyEntry[field.id] || '').includes(datedText)) {
+            weeklyEntry[field.id] = [weeklyEntry[field.id], datedText].filter(Boolean).join('\n\n');
+          }
+        });
+        value[weekStorageKey] = weeklyEntry;
+      });
+      value.__meta = { ...(value.__meta || {}), weeklyReviewMigrated: true };
+    }
+    if (!value.__longTerm?.strategy) {
+      const previousStrategy = Object.entries(value)
+        .filter(([key, entry]) => key !== '__longTerm' && String(entry?.strategy || '').trim())
+        .sort(([left], [right]) => right.localeCompare(left))[0]?.[1]?.strategy;
+      if (previousStrategy) value.__longTerm = { ...(value.__longTerm || {}), strategy: previousStrategy };
+    }
+    if (value.__longTerm?.strategy && !value.__longTerm?.strategyHtml) {
+      value.__longTerm.strategyHtml = escapeReviewHtml(value.__longTerm.strategy);
+    }
+    return value;
+  } catch {
+    return {};
+  }
+}
+
+function clampReviewStrategyWidth(value) {
+  const viewportLimit = typeof window === 'undefined' ? 680 : Math.max(320, Math.min(680, window.innerWidth * 0.55));
+  return Math.max(280, Math.min(viewportLimit, Number(value) || 360));
+}
+
+function readReviewStrategyWidth() {
+  if (typeof window === 'undefined') return 360;
+  return clampReviewStrategyWidth(window.localStorage.getItem(REVIEW_STRATEGY_WIDTH_STORAGE_KEY));
+}
+
+function clampReviewProblemsWidth(value) {
+  const viewportLimit = typeof window === 'undefined' ? 560 : Math.max(280, Math.min(560, window.innerWidth * 0.42));
+  return Math.max(240, Math.min(viewportLimit, Number(value) || 320));
+}
+
+function readReviewProblemsWidth() {
+  if (typeof window === 'undefined') return 320;
+  return clampReviewProblemsWidth(window.localStorage.getItem(REVIEW_PROBLEMS_WIDTH_STORAGE_KEY));
+}
+
+const REVIEW_TEXT_COLORS = [
+  { value: '#d9dee6', label: '默认' },
+  { value: '#f1c75b', label: '黄色' },
+  { value: '#ef767a', label: '红色' },
+  { value: '#69c58f', label: '绿色' },
+  { value: '#6fa8dc', label: '蓝色' },
+  { value: '#b18bd1', label: '紫色' },
+  { value: '#f09a62', label: '橙色' },
+];
+
+function ReviewRichTextEditor({ value, onChange, ariaLabel, placeholder, compact = false }) {
+  const editorRef = useRef(null);
+  const selectedRangeRef = useRef(null);
+  const [colorMenu, setColorMenu] = useState(null);
+
+  useLayoutEffect(() => {
+    if (editorRef.current && editorRef.current.innerHTML !== value) editorRef.current.innerHTML = value || '';
+  }, [value]);
+
+  useEffect(() => {
+    if (!colorMenu) return undefined;
+    const closeMenu = () => setColorMenu(null);
+    const closeOnEscape = (event) => {
+      if (event.key === 'Escape') closeMenu();
+    };
+    window.addEventListener('pointerdown', closeMenu);
+    window.addEventListener('keydown', closeOnEscape);
+    window.addEventListener('scroll', closeMenu, true);
+    return () => {
+      window.removeEventListener('pointerdown', closeMenu);
+      window.removeEventListener('keydown', closeOnEscape);
+      window.removeEventListener('scroll', closeMenu, true);
+    };
+  }, [colorMenu]);
+
+  const openColorMenu = (event) => {
+    event.preventDefault();
+    const selection = window.getSelection();
+    if (selection?.rangeCount) {
+      const range = selection.getRangeAt(0);
+      if (editorRef.current?.contains(range.commonAncestorContainer)) {
+        selectedRangeRef.current = range.cloneRange();
+      }
+    }
+    setColorMenu({
+      x: Math.min(event.clientX, window.innerWidth - 184),
+      y: Math.min(event.clientY, window.innerHeight - 58),
+    });
+  };
+
+  const applyTextColor = (event, color) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!editorRef.current) return;
+    editorRef.current.focus();
+    if (selectedRangeRef.current) {
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(selectedRangeRef.current);
+    }
+    document.execCommand('styleWithCSS', false, true);
+    document.execCommand('foreColor', false, color);
+    onChange(editorRef.current.innerHTML);
+    setColorMenu(null);
+  };
+
+  const insertLineBreak = (event) => {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    editorRef.current?.focus();
+    document.execCommand('insertLineBreak', false);
+    if (editorRef.current) onChange(editorRef.current.innerHTML);
+  };
+
+  return (
+    <div className="reviewRichEditor">
+      <div
+        ref={editorRef}
+        className="reviewRichEditorContent"
+        contentEditable
+        role="textbox"
+        aria-multiline="true"
+        aria-label={ariaLabel}
+        data-placeholder={placeholder}
+        data-compact={compact ? 'true' : 'false'}
+        suppressContentEditableWarning
+        onInput={(event) => onChange(event.currentTarget.innerHTML)}
+        onKeyDown={insertLineBreak}
+        onContextMenu={openColorMenu}
+      />
+      {colorMenu ? (
+        <div
+          className="reviewTextColorMenu"
+          style={{ left: colorMenu.x, top: colorMenu.y }}
+          role="menu"
+          aria-label={`${ariaLabel}字体颜色`}
+          onPointerDown={(event) => event.stopPropagation()}
+        >
+          <span>字体颜色</span>
+          {REVIEW_TEXT_COLORS.map((color) => (
+            <button
+              type="button"
+              key={color.value}
+              title={color.label}
+              aria-label={`设为${color.label}`}
+              style={{ '--review-text-color': color.value }}
+              onMouseDown={(event) => applyTextColor(event, color.value)}
+            />
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function ReviewPage({ graph }) {
+  const [selectedWeek, setSelectedWeek] = useState(reviewWeekKey);
+  const [notes, setNotes] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [entries, setEntries] = useState(readReviewEntries);
+  const [strategyWidth, setStrategyWidth] = useState(readReviewStrategyWidth);
+  const [problemsWidth, setProblemsWidth] = useState(readReviewProblemsWidth);
+  const reviewWorkspaceRef = useRef(null);
+  const reviewProblemsRef = useRef(null);
+  const entryKey = `week:${selectedWeek}`;
+  const entry = entries[entryKey] || {};
+  const longTermStrategy = entries.__longTerm?.strategyHtml || '';
+  const longTermProblems = entries.__longTerm?.problemsHtml
+    || escapeReviewHtml(entries.__longTerm?.problems || '');
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    api('/api/notes?limit=500&view=summary', { cache: 'no-store' })
+      .then((data) => {
+        if (!cancelled) {
+          setNotes(data.notes || []);
+          setLoadError('');
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) setLoadError(error.message);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    window.localStorage.setItem(REVIEW_STORAGE_KEY, JSON.stringify(entries));
+  }, [entries]);
+
+  const weekNotes = useMemo(() => notes
+    .filter((note) => reviewWeekKey(parseNoteDateTime(note?.received_at) || new Date(`${noteDateKey(note)}T12:00:00+08:00`)) === selectedWeek)
+    .sort((left, right) => noteReceivedTime(right) - noteReceivedTime(left)), [notes, selectedWeek]);
+  const priorityNotes = weekNotes.filter((note) => ['p0', 'p1', 'p2'].includes(notePriorityLevel(note)));
+  const tagCounts = useMemo(() => {
+    const counts = new Map();
+    weekNotes.forEach((note) => (note?.ai_output?.tags || []).forEach((tag) => counts.set(tag, (counts.get(tag) || 0) + 1)));
+    return [...counts.entries()].sort((left, right) => right[1] - left[1]).slice(0, 6);
+  }, [weekNotes]);
+  const watchedCompanies = useMemo(() => (graph?.nodes || [])
+    .filter((node) => node.type === 'company' && (isHoldingCompany(node) || isFocusWatchCompany(node)))
+    .sort((left, right) => Number(isHoldingCompany(right)) - Number(isHoldingCompany(left))), [graph]);
+
+  const updateEntry = (patch) => {
+    setEntries((current) => ({
+      ...current,
+      [entryKey]: { ...(current[entryKey] || {}), ...patch, updatedAt: new Date().toISOString() },
+    }));
+  };
+  const updateLongTermStrategy = (strategyHtml) => {
+    setEntries((current) => ({
+      ...current,
+      __longTerm: { ...(current.__longTerm || {}), strategyHtml, updatedAt: new Date().toISOString() },
+    }));
+  };
+  const updateLongTermProblems = (problemsHtml) => {
+    setEntries((current) => ({
+      ...current,
+      __longTerm: { ...(current.__longTerm || {}), problemsHtml, updatedAt: new Date().toISOString() },
+    }));
+  };
+  const completedSections = REVIEW_FIELDS.filter((field) => String(
+    entry[`${field.id}Html`] || entry[field.id] || '',
+  ).replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').trim()).length;
+  const startReviewStrategyResize = useCallback((event) => {
+    if (!reviewWorkspaceRef.current) return;
+    event.preventDefault();
+    const workspaceRight = reviewWorkspaceRef.current.getBoundingClientRect().right;
+    let currentWidth = strategyWidth;
+    const move = (moveEvent) => {
+      currentWidth = clampReviewStrategyWidth(workspaceRight - moveEvent.clientX);
+      setStrategyWidth(currentWidth);
+    };
+    const stop = () => {
+      window.localStorage.setItem(REVIEW_STRATEGY_WIDTH_STORAGE_KEY, String(currentWidth));
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', stop);
+      window.removeEventListener('pointercancel', stop);
+    };
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', stop);
+    window.addEventListener('pointercancel', stop);
+  }, [strategyWidth]);
+  const startReviewProblemsResize = useCallback((event) => {
+    if (!reviewProblemsRef.current) return;
+    event.preventDefault();
+    const problemsRight = reviewProblemsRef.current.getBoundingClientRect().right;
+    let currentWidth = problemsWidth;
+    const move = (moveEvent) => {
+      currentWidth = clampReviewProblemsWidth(problemsRight - moveEvent.clientX);
+      setProblemsWidth(currentWidth);
+    };
+    const stop = () => {
+      window.localStorage.setItem(REVIEW_PROBLEMS_WIDTH_STORAGE_KEY, String(currentWidth));
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', stop);
+      window.removeEventListener('pointercancel', stop);
+    };
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', stop);
+    window.addEventListener('pointercancel', stop);
+  }, [problemsWidth]);
+
+  return (
+    <section
+      className="reviewPage"
+      ref={reviewWorkspaceRef}
+      style={{
+        '--review-strategy-width': `${strategyWidth}px`,
+        '--review-problems-width': `${problemsWidth}px`,
+      }}
+    >
+      <div className="reviewMainPane">
+        <div className="reviewToolbar">
+        <div>
+          <b>{selectedWeek === reviewWeekKey() ? '本周复盘' : `${selectedWeek} 复盘`}</b>
+          <small>{reviewWeekRange(selectedWeek)}</small>
+          <span>记录会自动保存在当前浏览器</span>
+        </div>
+        <div className="reviewDateControls">
+          <button
+            type="button"
+            className="reviewWeekArrow"
+            onClick={() => setSelectedWeek((current) => shiftReviewWeek(current, -1))}
+            aria-label="上一周"
+            title="上一周"
+          >
+            ‹
+          </button>
+          <button type="button" onClick={() => setSelectedWeek(reviewWeekKey())}>本周</button>
+          <input type="week" value={selectedWeek} onChange={(event) => setSelectedWeek(event.target.value || reviewWeekKey())} aria-label="选择复盘周" />
+          <button
+            type="button"
+            className="reviewWeekArrow"
+            onClick={() => setSelectedWeek((current) => shiftReviewWeek(current, 1))}
+            aria-label="下一周"
+            title="下一周"
+          >
+            ›
+          </button>
+        </div>
+        </div>
+
+        <div className="reviewStats" aria-label="复盘概览">
+        <article><span>本周笔记</span><b>{weekNotes.length}</b><small>{loading ? '载入中' : '条输入'}</small></article>
+        <article><span>重点事项</span><b>{priorityNotes.length}</b><small>P0–P2</small></article>
+        <article><span>复盘周期</span><b>7</b><small>自然日</small></article>
+        <article><span>关注公司</span><b>{watchedCompanies.length}</b><small>持有 / 重点关注</small></article>
+        <article><span>完成度</span><b>{completedSections}/{REVIEW_FIELDS.length}</b><small>复盘模块</small></article>
+        </div>
+
+        {loadError ? <div className="operationError" role="alert">{loadError}</div> : null}
+        <div className="reviewDailyPane">
+          <div className="reviewEditorGrid">
+          {REVIEW_FIELDS.map((field) => (
+            <section className={`reviewEditorCard reviewEditorCard-${field.id}`} key={field.id}>
+              <span>{field.label}</span>
+              <ReviewRichTextEditor
+                value={entry[`${field.id}Html`] || escapeReviewHtml(entry[field.id] || '')}
+                ariaLabel={field.label}
+                placeholder={field.placeholder}
+                compact
+                onChange={(html) => updateEntry({ [`${field.id}Html`]: html })}
+              />
+            </section>
+          ))}
+          </div>
+
+          <aside className="reviewContextRail">
+          <section>
+            <header><b>本周重点</b><span>{priorityNotes.length}</span></header>
+            <div className="reviewContextList">
+              {priorityNotes.length ? priorityNotes.slice(0, 8).map((note) => (
+                <article key={note.id}>
+                  <i className={`importanceBadge importance-${notePriorityLevel(note)}`}>{notePriorityLevel(note).toUpperCase()}</i>
+                  <div><b>{noteTitle(note)}</b><small>{formatNoteRecordTime(note, { date: false, seconds: false })}</small></div>
+                </article>
+              )) : <p>{loading ? '正在载入…' : '本周暂无 P0–P2 笔记'}</p>}
+            </div>
+          </section>
+
+          <section>
+            <header><b>本周高频标签</b><span>{tagCounts.length}</span></header>
+            <div className="reviewTagCloud">
+              {tagCounts.length ? tagCounts.map(([tag, count]) => <span key={tag}>{tag}<b>{count}</b></span>) : <p>暂无标签数据</p>}
+            </div>
+          </section>
+
+          <section>
+            <header><b>关注清单</b><span>{watchedCompanies.length}</span></header>
+            <div className="reviewWatchList">
+              {watchedCompanies.slice(0, 10).map((company) => (
+                <div key={company.id}><b>{itemLabel(company)}</b><small>{isHoldingCompany(company) ? '持有' : '重点关注'}</small></div>
+              ))}
+              {!watchedCompanies.length ? <p>暂无持有或重点关注公司</p> : null}
+            </div>
+          </section>
+          </aside>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        className="reviewProblemsResizeHandle"
+        aria-label="调整宏观要点卡片宽度"
+        title="拖拽调整宏观要点宽度"
+        onPointerDown={startReviewProblemsResize}
+      />
+
+      <section ref={reviewProblemsRef} className="reviewEditorCard reviewEditorCardProblems reviewProblemsGlobal">
+        <span>宏观要点 <small>全局沉淀</small></span>
+        <ReviewRichTextEditor
+          value={longTermProblems}
+          ariaLabel="宏观要点"
+          placeholder="持续记录宏观环境、政策、流动性、经济周期与市场风险等长期要点…"
+          onChange={updateLongTermProblems}
+        />
+      </section>
+
+      <button
+        type="button"
+        className="reviewStrategyResizeHandle"
+        aria-label="调整交易策略卡片宽度"
+        title="拖拽调整交易策略宽度"
+        onPointerDown={startReviewStrategyResize}
+      />
+
+      <section className="reviewEditorCard reviewEditorCardStrategy">
+        <span>交易策略 <small>长期沉淀</small></span>
+        <ReviewRichTextEditor
+          value={longTermStrategy}
+          ariaLabel="交易策略"
+          placeholder="沉淀长期有效的交易方向、入场条件、仓位安排、止盈止损与失效条件…"
+          onChange={updateLongTermStrategy}
+        />
+      </section>
     </section>
   );
 }
@@ -6254,8 +10615,10 @@ function App() {
   const [expansionTarget, setExpansionTarget] = useState(null);
   const [timelineAllExpanded, setTimelineAllExpanded] = useState(false);
   const [timelineExpansionTarget, setTimelineExpansionTarget] = useState(null);
+  const [timelineSearchTarget, setTimelineSearchTarget] = useState(null);
   const [stockSearchOpen, setStockSearchOpen] = useState(false);
   const [stockSearchQuery, setStockSearchQuery] = useState('');
+  const [noteLabelMatchState, setNoteLabelMatchState] = useState(null);
   const [noteSearchOpen, setNoteSearchOpen] = useState(false);
   const [noteSearchQuery, setNoteSearchQuery] = useState('');
   const [noteSearchResults, setNoteSearchResults] = useState([]);
@@ -6264,14 +10627,17 @@ function App() {
   const [searchFocusedIds, setSearchFocusedIds] = useState([]);
   const [collapsedHotRailIds, setCollapsedHotRailIds] = useState(readHotRailCollapseState);
   const [hotRankSortMode, setHotRankSortMode] = useState('default');
-  const [activeNav, setActiveNav] = useState('industry');
+  const [activeNav, setActiveNav] = useState(viewFromLocation);
+  const [marketRefreshKey, setMarketRefreshKey] = useState(0);
   const [industryRefreshKey, setIndustryRefreshKey] = useState(0);
   const [timelineRefreshKey, setTimelineRefreshKey] = useState(0);
+  const [reviewRefreshKey, setReviewRefreshKey] = useState(0);
   const stockSearchInputRef = useRef(null);
   const noteSearchInputRef = useRef(null);
 
   const load = () => api('/api/graph', { cache: 'no-store' })
     .then((nextGraph) => {
+      setError('');
       setGraph(nextGraph);
       return nextGraph;
     })
@@ -6281,8 +10647,52 @@ function App() {
     });
 
   useEffect(() => {
-    load();
+    if (activeNav !== 'home' && !graph) load();
+  }, [activeNav]);
+
+  useEffect(() => {
+    const currentScript = document.querySelector('script[src*="/assets/index-app.js"]')?.getAttribute('src') || '';
+    const currentStylesheet = document.querySelector('link[href*="/assets/index-app.css"]')?.getAttribute('href') || '';
+    if (!currentScript && !currentStylesheet) return undefined;
+    let checking = false;
+    const checkForFrontendUpdate = async () => {
+      if (checking || document.visibilityState !== 'visible') return;
+      checking = true;
+      try {
+        const response = await fetch(`/?frontend-version-check=${Date.now()}`, { cache: 'no-store' });
+        if (!response.ok) return;
+        const html = await response.text();
+        const nextDocument = new DOMParser().parseFromString(html, 'text/html');
+        const nextScript = nextDocument.querySelector('script[src*="/assets/index-app.js"]')?.getAttribute('src') || '';
+        const nextStylesheet = nextDocument.querySelector('link[href*="/assets/index-app.css"]')?.getAttribute('href') || '';
+        if ((nextScript && nextScript !== currentScript) || (nextStylesheet && nextStylesheet !== currentStylesheet)) {
+          window.location.reload();
+        }
+      } catch {
+        // Keep the current page available while the local service is restarting.
+      } finally {
+        checking = false;
+      }
+    };
+    const intervalId = window.setInterval(checkForFrontendUpdate, 15000);
+    window.addEventListener('focus', checkForFrontendUpdate);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', checkForFrontendUpdate);
+    };
   }, []);
+
+  useEffect(() => {
+    const syncViewFromLocation = () => setActiveNav(viewFromLocation());
+    if (!window.location.hash) updateViewLocation('home', true);
+    window.addEventListener('hashchange', syncViewFromLocation);
+    return () => window.removeEventListener('hashchange', syncViewFromLocation);
+  }, []);
+
+  const selectNavigation = (viewId) => {
+    setActiveNav(viewId);
+    updateViewLocation(viewId);
+  };
 
   useEffect(() => {
     const onKeyDown = (event) => {
@@ -6307,15 +10717,16 @@ function App() {
   }, [activeNav]);
 
   const lanes = useMemo(() => LANES.map((lane) => ({ ...lane, label: lanePrefs.labels[lane.id] || lane.label })), [lanePrefs.labels]);
+  const laneLabelsByChain = lanePrefs.laneLabelsByChain || {};
   const customLanesByChain = useMemo(() => Object.fromEntries(Object.entries(lanePrefs.customLanesByChain || {}).map(([chainId, chainLanes]) => [
     chainId,
     (Array.isArray(chainLanes) ? chainLanes : []).map((lane, index) => ({
       id: lane.id,
-      label: lanePrefs.labels[lane.id] || lane.label,
+      label: laneLabelsByChain[chainId]?.[lane.id] || lanePrefs.labels[lane.id] || lane.label,
       tone: lane.tone || CUSTOM_LANE_TONES[index % CUSTOM_LANE_TONES.length],
       custom: true,
     })),
-  ])), [lanePrefs.customLanesByChain, lanePrefs.labels]);
+  ])), [lanePrefs.customLanesByChain, lanePrefs.labels, laneLabelsByChain]);
   const configuredLanes = useMemo(() => [
     ...lanes,
     ...Object.values(customLanesByChain).flat(),
@@ -6323,6 +10734,7 @@ function App() {
   const hiddenLaneIdsByChain = lanePrefs.hiddenLaneIdsByChain || {};
   const chainColors = lanePrefs.chainColors || {};
   const themes = useMemo(() => (graph ? buildIndustryMap(graph, configuredLanes) : []), [graph, configuredLanes]);
+  const cycleSearchOptions = useMemo(() => industryCycleSearchOptions(themes), [themes]);
   const selection = useMemo(() => findSelection(themes, selectedId), [themes, selectedId]);
   const companyAppearances = useMemo(() => collectCompanyAppearances(themes, selection?.item, configuredLanes), [themes, selection?.item, configuredLanes]);
   const hotRankings = useMemo(() => collectHotRankings(themes, hotRankSortMode), [themes, hotRankSortMode]);
@@ -6340,7 +10752,7 @@ function App() {
     let cancelled = false;
     const timer = window.setTimeout(() => {
       setNoteSearchLoading(true);
-      api(`/api/notes?q=${encodeURIComponent(query)}&limit=80`, { cache: 'no-store' })
+      api(`/api/notes?q=${encodeURIComponent(query)}&limit=80&view=summary`, { cache: 'no-store' })
         .then((data) => {
           if (!cancelled) setNoteSearchResults(data.notes || []);
         })
@@ -6372,8 +10784,16 @@ function App() {
     setExpansionTarget({ expanded: nextExpanded, nonce: Date.now() });
   };
   const refreshCurrentView = () => {
+    if (activeNav === 'market') {
+      setMarketRefreshKey((value) => value + 1);
+      return;
+    }
     if (activeNav === 'timeline') {
       setTimelineRefreshKey((value) => value + 1);
+      return;
+    }
+    if (activeNav === 'review') {
+      setReviewRefreshKey((value) => value + 1);
       return;
     }
     setStockSearchOpen(false);
@@ -6386,16 +10806,49 @@ function App() {
         if (nextGraph) setIndustryRefreshKey((value) => value + 1);
       });
   };
-  const selectStockSearchResult = (result) => {
+  const focusIndustryResult = (result, { exclusive = false } = {}) => {
+    if (!result?.item?.id) return;
     setSelectedId(result.item.id);
-    setSearchFocusedIds(result.nodeIds);
-    setExpansionTarget({ keys: result.expansionKeys, nonce: Date.now() });
+    setSearchFocusedIds(result.nodeIds || [result.item.id]);
+    setExpansionTarget({ keys: result.expansionKeys || [], exclusive, nonce: Date.now() });
+  };
+  const selectStockSearchResult = (result) => {
+    if (activeNav === 'timeline') {
+      setTimelineSearchTarget({ result, nonce: Date.now() });
+      setStockSearchOpen(false);
+      return;
+    }
+    focusIndustryResult(result);
+    setNoteLabelMatchState((current) => {
+      if (!current?.results?.length) return current;
+      const index = current.results.findIndex((item) => item.item.id === result.item.id);
+      return index >= 0 ? { ...current, index } : current;
+    });
     setStockSearchOpen(false);
   };
   const selectNoteSearchResult = (note) => {
     if (!note?.id) return;
     setNoteSearchTarget({ note, query: noteSearchQuery.trim(), nonce: Date.now() });
     setNoteSearchOpen(false);
+  };
+  const openIndustryFromNoteLabel = (label) => {
+    const results = industryResultsForNoteLabel(themes, label, configuredLanes);
+    const result = results[0];
+    if (!result?.item?.id) return false;
+    setStockSearchQuery(label);
+    setStockSearchOpen(true);
+    setNoteLabelMatchState({ label, results, index: 0 });
+    focusIndustryResult(result, { exclusive: true });
+    setActiveNav('industry');
+    updateViewLocation('industry');
+    return true;
+  };
+  const showNextNoteLabelMatch = () => {
+    if (!noteLabelMatchState?.results?.length) return;
+    const nextIndex = (noteLabelMatchState.index + 1) % noteLabelMatchState.results.length;
+    const result = noteLabelMatchState.results[nextIndex];
+    setNoteLabelMatchState((current) => ({ ...current, index: nextIndex }));
+    focusIndustryResult(result, { exclusive: true });
   };
 
   useEffect(() => {
@@ -6408,20 +10861,32 @@ function App() {
   }, [searchFocusedIds, expansionTarget]);
 
   useEffect(() => {
-    window.localStorage.setItem(LANE_PREFS_KEY, JSON.stringify(lanePrefs));
+    persistSharedUiPreference(LANE_PREFS_KEY, JSON.stringify(lanePrefs));
   }, [lanePrefs]);
 
   useEffect(() => {
     window.localStorage.setItem(HOT_RAIL_COLLAPSE_STORAGE_KEY, JSON.stringify(collapsedHotRailIds));
   }, [collapsedHotRailIds]);
 
-  const renameLane = (lane, nextLabel = null) => {
+  const renameLane = (chain, lane, nextLabel = null) => {
     const currentLabel = lane.label;
     const label = nextLabel === null ? window.prompt('重命名列名', currentLabel)?.trim() : String(nextLabel).trim();
     if (!label || label === currentLabel) return;
     setLanePrefs((current) => ({
       ...current,
-      labels: { ...current.labels, [lane.id]: label },
+      laneLabelsByChain: {
+        ...(current.laneLabelsByChain || {}),
+        [chain.id]: {
+          ...(current.laneLabelsByChain?.[chain.id] || {}),
+          [lane.id]: label,
+        },
+      },
+      customLanesByChain: lane.custom ? {
+        ...(current.customLanesByChain || {}),
+        [chain.id]: (current.customLanesByChain?.[chain.id] || []).map((item) => (
+          item.id === lane.id ? { ...item, label } : item
+        )),
+      } : current.customLanesByChain,
     }));
   };
 
@@ -6445,7 +10910,6 @@ function App() {
     };
     setLanePrefs((current) => ({
       ...current,
-      labels: { ...current.labels, [id]: label },
       customLanes: [],
       customLanesByChain: {
         ...(current.customLanesByChain || {}),
@@ -6815,6 +11279,36 @@ function App() {
     const metadata = stock ? stockMetadataFromIndex(stock) : null;
     if (!label || (label === currentLabel && !metadata)) return;
     const previousGraph = graph;
+    if (isDirectCompanyGroup(item)) {
+      const parentId = realNodeId(item);
+      const laneId = item.metadata?.lane || 'midstream';
+      const parentNode = (graph?.nodes || []).find((node) => node.id === parentId);
+      if (!parentNode) return;
+      const directGroupLabels = {
+        ...(parentNode.metadata?.direct_group_labels || {}),
+        [laneId]: label,
+      };
+      setGraph((current) => ({
+        ...current,
+        nodes: (current?.nodes || []).map((node) => (
+          node.id === parentId
+            ? { ...node, metadata: { ...(node.metadata || {}), direct_group_labels: directGroupLabels } }
+            : node
+        )),
+      }));
+      try {
+        const response = await fetch(`/api/nodes/${encodeURIComponent(parentId)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ metadata: { direct_group_labels: directGroupLabels } }),
+        });
+        if (!response.ok) throw new Error(await response.text());
+      } catch (err) {
+        setGraph(previousGraph);
+        setError(err.message);
+      }
+      return;
+    }
     setGraph((current) => applySharedPatch(current, item, { label, ...(metadata ? { metadata } : {}) }));
     try {
       const response = await fetch(`/api/nodes/${encodeURIComponent(item.id)}`, {
@@ -6829,16 +11323,25 @@ function App() {
     }
   };
 
-  if (error) {
-    return <main className="appShell"><div className="errorBox">{error}</div></main>;
-  }
+  if (activeNav === 'home') return <LandingPage />;
+
   if (!graph) {
+    if (error) {
+      return (
+        <main className="appShell">
+          <div className="errorBox" role="alert">
+            <p>{error}</p>
+            <button type="button" onClick={load}>重试</button>
+          </div>
+        </main>
+      );
+    }
     return <main className="appShell"><div className="loading">加载产业链...</div></main>;
   }
 
   return (
     <main className="appShell appShellWithNav">
-      <AppNavRail activeId={activeNav} onSelect={setActiveNav} />
+      <AppNavRail activeId={activeNav} onSelect={selectNavigation} />
       <section className="appView">
         <header className="topbar">
           <div>
@@ -6847,18 +11350,33 @@ function App() {
           </div>
           <div className="topbarActions">
             {activeNav === 'industry' ? <button className="topbarIconButton" aria-label="添加大板块" title="添加大板块" onClick={() => openAddDialog({ kind: 'theme' })}>＋</button> : null}
-            {activeNav === 'industry' ? (
-              <InlineStockSearch
-                open={stockSearchOpen}
-                query={stockSearchQuery}
-                results={stockResults}
-                onQueryChange={setStockSearchQuery}
-                onSelect={selectStockSearchResult}
-                onOpen={() => setStockSearchOpen(true)}
-                onClose={() => setStockSearchOpen(false)}
-                onClearFocus={() => setSearchFocusedIds([])}
-                inputRef={stockSearchInputRef}
-              />
+            {activeNav === 'industry' || activeNav === 'timeline' ? (
+              <div className="topbarSearchGroup">
+                <InlineStockSearch
+                  open={stockSearchOpen}
+                  query={stockSearchQuery}
+                  results={activeNav === 'industry' && noteLabelMatchState?.results?.length ? noteLabelMatchState.results : stockResults}
+                  onQueryChange={(query) => {
+                    setStockSearchQuery(query);
+                    setNoteLabelMatchState(null);
+                  }}
+                  onSelect={selectStockSearchResult}
+                  onOpen={() => setStockSearchOpen(true)}
+                  onClose={() => setStockSearchOpen(false)}
+                  onClearFocus={() => setSearchFocusedIds([])}
+                  inputRef={stockSearchInputRef}
+                />
+                {activeNav === 'industry' && noteLabelMatchState?.results?.length > 1 ? (
+                  <button
+                    type="button"
+                    className="stockSearchNextButton"
+                    onClick={showNextNoteLabelMatch}
+                    title="按匹配优先级跳转到下一项"
+                  >
+                    下一项 {noteLabelMatchState.index + 1}/{noteLabelMatchState.results.length}
+                  </button>
+                ) : null}
+              </div>
             ) : null}
             {activeNav === 'industry' || activeNav === 'timeline' ? (
               <button onClick={toggleAllSections}>
@@ -6881,16 +11399,32 @@ function App() {
             <button onClick={refreshCurrentView}>刷新</button>
           </div>
         </header>
-        {activeNav === 'timeline' ? (
+        {error ? (
+          <div className="operationError" role="alert">
+            <span>{error}</span>
+            <button type="button" onClick={() => setError('')} aria-label="关闭错误提示">×</button>
+          </div>
+        ) : null}
+        {activeNav === 'market' ? (
+          <KlinePage refreshKey={marketRefreshKey} />
+        ) : activeNav === 'timeline' ? (
           <TimelinePage
             key={timelineRefreshKey}
             themes={themes}
             lanes={configuredLanes}
             expansionTarget={timelineExpansionTarget}
+            searchTarget={timelineSearchTarget}
             onExpansionStateChange={setTimelineAllExpanded}
           />
         ) : activeNav === 'notes' ? (
-          <NotesPage graph={graph} searchTarget={noteSearchTarget} />
+          <NotesPage
+            graph={graph}
+            searchTarget={noteSearchTarget}
+            onOpenIndustryLabel={openIndustryFromNoteLabel}
+            industryCycleOptions={cycleSearchOptions}
+          />
+        ) : activeNav === 'review' ? (
+          <ReviewPage key={reviewRefreshKey} graph={graph} />
         ) : activeNav === 'frontier' ? (
           <FrontierInfoPage graph={graph} />
         ) : (
@@ -6909,6 +11443,7 @@ function App() {
                 key={industryRefreshKey}
                 themes={themes}
                 lanes={lanes}
+                laneLabelsByChain={laneLabelsByChain}
                 customLanesByChain={customLanesByChain}
                 hiddenLaneIdsByChain={hiddenLaneIdsByChain}
                 chainColors={chainColors}
@@ -6957,4 +11492,6 @@ function App() {
   );
 }
 
-createRoot(document.getElementById('root')).render(<App />);
+void synchronizeSharedUiPreferences()
+  .catch(() => {})
+  .finally(() => createRoot(document.getElementById('root')).render(<App />));

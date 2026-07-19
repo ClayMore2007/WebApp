@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import re
 import sqlite3
 import time
 import unicodedata
@@ -18,6 +20,7 @@ except ImportError:  # pragma: no cover - optional local dependency
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "data" / "app.db"
 SOURCE = "eastmoney_push2_clist"
+CORPORATE_ACTION_PREFIX_RE = re.compile(r"^(?:XD|XR|DR)", re.IGNORECASE)
 
 
 PINYIN_BOUNDARIES = [
@@ -123,6 +126,83 @@ def board_from_code(code: str) -> str:
     return ""
 
 
+def has_corporate_action_prefix(name: str) -> bool:
+    return bool(CORPORATE_ACTION_PREFIX_RE.match(str(name or "").strip()))
+
+
+def fetch_json(url: str, timeout: int = 30, retries: int = 4) -> dict:
+    last_error: Exception | None = None
+    for attempt in range(retries):
+        request = Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "application/json, text/plain, */*",
+                "Referer": "https://quote.eastmoney.com/",
+                "Connection": "close",
+            },
+        )
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except Exception as exc:
+            last_error = exc
+            if attempt + 1 < retries:
+                time.sleep(0.5 * (attempt + 1))
+    if last_error:
+        raise last_error
+    return {}
+
+
+def fetch_canonical_name(stock: dict) -> str:
+    code = str(stock.get("code") or "").strip()
+    exchange = str(stock.get("exchange") or "").upper()
+    if not code:
+        return ""
+    secid = f"{'1' if exchange == 'SH' else '0'}.{code}"
+    url = f"https://push2.eastmoney.com/api/qt/stock/get?{urlencode({'secid': secid, 'fields': 'f57,f58'})}"
+    try:
+        payload = fetch_json(url, timeout=15)
+    except Exception:
+        return ""
+    name = str((payload.get("data") or {}).get("f58") or "").strip()
+    return name if name and not has_corporate_action_prefix(name) else ""
+
+
+def finalize_stock_names(stocks: list[dict]) -> list[dict]:
+    temporary = [stock for stock in stocks if has_corporate_action_prefix(stock.get("quote_name", ""))]
+    canonical_by_ticker: dict[str, str] = {}
+    if temporary:
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            future_by_ticker = {executor.submit(fetch_canonical_name, stock): stock["ticker"] for stock in temporary}
+            for future in as_completed(future_by_ticker):
+                ticker = future_by_ticker[future]
+                try:
+                    canonical_by_ticker[ticker] = future.result()
+                except Exception:
+                    canonical_by_ticker[ticker] = ""
+
+    for stock in stocks:
+        quote_name = str(stock.get("quote_name") or "").strip()
+        canonical_name = canonical_by_ticker.get(stock["ticker"], "") or quote_name
+        if has_corporate_action_prefix(canonical_name):
+            canonical_name = CORPORATE_ACTION_PREFIX_RE.sub("", canonical_name, count=1).strip()
+        pinyin_initials = initials(canonical_name)
+        pinyin_aliases = " ".join(pinyin_initial_aliases(canonical_name))
+        stock.update(
+            {
+                "name": canonical_name,
+                "pinyin_initials": pinyin_initials,
+                "pinyin_aliases": pinyin_aliases,
+                "search_text": (
+                    f"{stock['ticker']} {stock['code']} {canonical_name} {quote_name} "
+                    f"{pinyin_initials} {pinyin_aliases} {stock['industry']}"
+                ).lower(),
+            }
+        )
+    return stocks
+
+
 def fetch_page(page: int, size: int = 100) -> list[dict]:
     params = {
         "pn": page,
@@ -136,10 +216,8 @@ def fetch_page(page: int, size: int = 100) -> list[dict]:
         "fs": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048",
         "fields": "f12,f13,f14,f100",
     }
-    url = f"https://push2.eastmoney.com/api/qt/clist/get?{urlencode(params)}"
-    request = Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urlopen(request, timeout=30) as response:
-        payload = json.loads(response.read().decode("utf-8"))
+    url = f"https://push2delay.eastmoney.com/api/qt/clist/get?{urlencode(params)}"
+    payload = fetch_json(url)
     return payload.get("data", {}).get("diff", []) or []
 
 
@@ -163,21 +241,20 @@ def fetch_stocks() -> list[dict]:
             seen_codes.add(code)
             exchange = exchange_from_market(row.get("f13"), code)
             ticker = f"{exchange}{code}"
-            pinyin_initials = initials(name)
-            pinyin_aliases = " ".join(pinyin_initial_aliases(name))
             industry = str(row.get("f100") or "").strip()
             stocks.append(
                 {
                     "ticker": ticker,
                     "code": code,
                     "name": name,
+                    "quote_name": name,
                     "exchange": exchange,
                     "market": "A股",
                     "board": board_from_code(code),
                     "industry": industry,
-                    "pinyin_initials": pinyin_initials,
-                    "pinyin_aliases": pinyin_aliases,
-                    "search_text": f"{ticker} {code} {name} {pinyin_initials} {pinyin_aliases} {industry}".lower(),
+                    "pinyin_initials": "",
+                    "pinyin_aliases": "",
+                    "search_text": "",
                     "source": SOURCE,
                 }
             )
@@ -186,7 +263,7 @@ def fetch_stocks() -> list[dict]:
         if len(rows) < 100:
             break
         time.sleep(0.08)
-    return stocks
+    return finalize_stock_names(stocks)
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
@@ -214,6 +291,66 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_stock_master_code ON stock_master(code)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_stock_master_name ON stock_master(name)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_stock_master_initials ON stock_master(pinyin_initials)")
+
+
+def repair_prefixed_company_names(conn: sqlite3.Connection, stocks: list[dict]) -> int:
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "graph_nodes" not in tables or "entity_profiles" not in tables:
+        return 0
+    stock_by_ticker = {str(stock["ticker"]).upper(): stock for stock in stocks}
+    repaired = 0
+    profile_names: dict[str, str] = {}
+    for profile_id, label, metadata_json in conn.execute(
+        "SELECT id, label, metadata_json FROM entity_profiles WHERE entity_type = 'company'"
+    ).fetchall():
+        try:
+            metadata = json.loads(metadata_json or "{}")
+        except json.JSONDecodeError:
+            metadata = {}
+        ticker = str(metadata.get("ticker") or "").upper()
+        stock = stock_by_ticker.get(ticker)
+        if not stock or not has_corporate_action_prefix(label):
+            continue
+        metadata.update(
+            {
+                "pinyin_initials": stock["pinyin_initials"],
+                "pinyin_aliases": stock["pinyin_aliases"],
+            }
+        )
+        conn.execute(
+            "UPDATE entity_profiles SET label = ?, metadata_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (stock["name"], json.dumps(metadata, ensure_ascii=False), profile_id),
+        )
+        profile_names[str(profile_id)] = stock["name"]
+        repaired += 1
+
+    for node_id, label, metadata_json in conn.execute(
+        "SELECT id, label, metadata_json FROM graph_nodes WHERE type = 'company'"
+    ).fetchall():
+        if not has_corporate_action_prefix(label):
+            continue
+        try:
+            metadata = json.loads(metadata_json or "{}")
+        except json.JSONDecodeError:
+            metadata = {}
+        ticker = str(metadata.get("ticker") or "").upper()
+        stock = stock_by_ticker.get(ticker)
+        canonical_name = stock["name"] if stock else profile_names.get(str(metadata.get("entity_id") or ""), "")
+        if not canonical_name:
+            continue
+        if stock:
+            metadata.update(
+                {
+                    "pinyin_initials": stock["pinyin_initials"],
+                    "pinyin_aliases": stock["pinyin_aliases"],
+                }
+            )
+        conn.execute(
+            "UPDATE graph_nodes SET label = ?, metadata_json = ? WHERE id = ?",
+            (canonical_name, json.dumps(metadata, ensure_ascii=False), node_id),
+        )
+        repaired += 1
+    return repaired
 
 
 def save(stocks: list[dict]) -> None:
@@ -246,6 +383,7 @@ def save(stocks: list[dict]) -> None:
             """,
             [{**stock, "updated_at": now} for stock in stocks],
         )
+        repair_prefixed_company_names(conn, stocks)
 
 
 def main() -> int:

@@ -1,18 +1,21 @@
 from pathlib import Path
 import sqlite3
+import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "data" / "app.db"
 SCHEMA_PATH = ROOT / "backend" / "app" / "db" / "schema.sql"
+sys.path.insert(0, str(ROOT))
+
+from backend.app.db.migrations import apply_migrations  # noqa: E402
 
 
 def main() -> int:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    schema = SCHEMA_PATH.read_text(encoding="utf-8")
     with sqlite3.connect(DB_PATH) as conn:
-        conn.executescript(schema)
-    print(f"initialized {DB_PATH}")
+        version = apply_migrations(conn, SCHEMA_PATH)
+    print(f"initialized {DB_PATH} at schema version {version}")
     return 0
 
 

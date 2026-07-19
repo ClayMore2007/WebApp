@@ -6,16 +6,23 @@ import os
 import re
 import subprocess
 import sys
+import traceback
 from html import unescape
 from datetime import datetime, timedelta, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 import sqlite3
+import threading
 import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+
+try:
+    from .db.migrations import apply_migrations, repair_orphan_references
+except ImportError:  # direct script execution
+    from db.migrations import apply_migrations, repair_orphan_references
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,6 +56,19 @@ def load_local_env() -> None:
 load_local_env()
 
 
+_SCHEMA_READY = False
+_SCHEMA_LOCK = threading.Lock()
+_MARKET_CACHE_LOCK = threading.Lock()
+MARKET_CACHE_DIR = ROOT / "data" / "market_cache"
+MARKET_INDEX_INSTRUMENTS = [
+    {"id": "index-shanghai", "secid": "1.000001", "name": "上证指数", "kind": "index"},
+    {"id": "index-shenzhen", "secid": "0.399001", "name": "深证成指", "kind": "index"},
+    {"id": "index-chinext", "secid": "0.399006", "name": "创业板指", "kind": "index"},
+    {"id": "index-star50", "secid": "1.000688", "name": "科创50", "kind": "index"},
+    {"id": "index-csi300", "secid": "1.000300", "name": "沪深300", "kind": "index"},
+]
+
+
 def row_to_dict(row: sqlite3.Row) -> dict:
     result = dict(row)
     for key in ("metadata_json", "config_json"):
@@ -61,15 +81,22 @@ def row_to_dict(row: sqlite3.Row) -> dict:
 
 
 def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    global _SCHEMA_READY
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
-    ensure_entity_schema(conn)
-    ensure_stock_schema(conn)
-    ensure_notes_schema(conn)
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 10000")
+    if not _SCHEMA_READY:
+        with _SCHEMA_LOCK:
+            if not _SCHEMA_READY:
+                apply_migrations(conn, ROOT / "backend" / "app" / "db" / "schema.sql")
+                conn.commit()
+                _SCHEMA_READY = True
     return conn
 
 
-SHAREABLE_ENTITY_TYPES = {"company", "stage", "segment", "material", "component", "process"}
+SHAREABLE_ENTITY_TYPES = {"company"}
+FRONTIER_NOTE_SOURCES = {"investment_news", "vibe_research"}
 SHARED_METADATA_KEYS = {
     "note",
     "holding",
@@ -92,6 +119,63 @@ SHARED_METADATA_KEYS = {
     "website",
     "aliases",
 }
+
+UI_PREFERENCE_KEYS = {
+    "ai-research-lane-prefs",
+    "ai-research-notes-market-kline-v1",
+}
+
+
+def ensure_ui_preferences_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ui_preferences (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL,
+          updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+
+
+def get_ui_preferences() -> dict:
+    with get_connection() as conn:
+        ensure_ui_preferences_schema(conn)
+        rows = conn.execute(
+            "SELECT key, value FROM ui_preferences WHERE key IN (?, ?)",
+            tuple(sorted(UI_PREFERENCE_KEYS)),
+        ).fetchall()
+    return {"preferences": {row["key"]: row["value"] for row in rows}}
+
+
+def save_ui_preferences(payload: dict) -> dict:
+    preferences = payload.get("preferences")
+    if not isinstance(preferences, dict):
+        raise ValueError("preferences must be an object")
+    normalized = {}
+    for key, value in preferences.items():
+        if key not in UI_PREFERENCE_KEYS:
+            continue
+        if not isinstance(value, str):
+            raise ValueError(f"preference {key} must be a string")
+        if len(value.encode("utf-8")) > 1_000_000:
+            raise ValueError(f"preference {key} is too large")
+        normalized[key] = value
+    with get_connection() as conn:
+        ensure_ui_preferences_schema(conn)
+        for key, value in normalized.items():
+            conn.execute(
+                """
+                INSERT INTO ui_preferences (key, value, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET
+                  value = excluded.value,
+                  updated_at = CURRENT_TIMESTAMP
+                """,
+                (key, value),
+            )
+        conn.commit()
+    return get_ui_preferences()
 
 
 def ensure_entity_schema(conn: sqlite3.Connection) -> None:
@@ -203,6 +287,16 @@ def ensure_notes_schema(conn: sqlite3.Connection) -> None:
           FOREIGN KEY (note_id) REFERENCES notes(id)
         );
 
+        CREATE TABLE IF NOT EXISTS note_overview_analyses (
+          id TEXT PRIMARY KEY,
+          notes_signature TEXT NOT NULL,
+          note_count INTEGER NOT NULL DEFAULT 0,
+          provider TEXT NOT NULL DEFAULT 'deepseek',
+          model TEXT NOT NULL DEFAULT '',
+          analysis_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
         CREATE TABLE IF NOT EXISTS investment_news_item_analysis (
           id TEXT PRIMARY KEY,
           source_url TEXT NOT NULL DEFAULT '',
@@ -226,6 +320,7 @@ def ensure_notes_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_note_ai_outputs_note ON note_ai_outputs(note_id);
         CREATE INDEX IF NOT EXISTS idx_note_links_note ON note_links(note_id);
         CREATE INDEX IF NOT EXISTS idx_note_links_node ON note_links(node_id);
+        CREATE INDEX IF NOT EXISTS idx_note_overview_created ON note_overview_analyses(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_investment_news_item_analysis_url ON investment_news_item_analysis(source_url);
         """
     )
@@ -456,8 +551,37 @@ def update_entity_profile(conn: sqlite3.Connection, entity_id: str, payload: dic
 
 
 def attach_entities(conn: sqlite3.Connection, nodes: list[dict]) -> list[dict]:
+    entity_ids: dict[str, str] = {}
     for node in nodes:
-        ensure_entity_profile(conn, node)
+        node_type = str(node.get("type") or "")
+        if node_type not in SHAREABLE_ENTITY_TYPES:
+            continue
+        metadata = node.get("metadata") or {}
+        entity_id = str(metadata.get("entity_id") or "") or entity_id_for(
+            node_type,
+            str(node.get("label") or ""),
+            metadata,
+        )
+        if entity_id:
+            entity_ids[str(node.get("id") or "")] = entity_id
+
+    profiles: dict[str, dict] = {}
+    unique_ids = list(dict.fromkeys(entity_ids.values()))
+    for offset in range(0, len(unique_ids), 800):
+        batch = unique_ids[offset:offset + 800]
+        placeholders = ",".join("?" for _ in batch)
+        for row in conn.execute(f"SELECT * FROM entity_profiles WHERE id IN ({placeholders})", batch):
+            profile = row_to_dict(row)
+            profiles[str(profile["id"])] = profile
+
+    for node in nodes:
+        entity_id = entity_ids.get(str(node.get("id") or ""))
+        if not entity_id:
+            continue
+        node["entity_id"] = entity_id
+        profile = profiles.get(entity_id)
+        if profile:
+            node["entity"] = profile
     return nodes
 
 
@@ -730,6 +854,289 @@ def search_stocks(query: str, limit: int = 20) -> list[dict]:
     return rows_to_dicts(rows)
 
 
+def _market_cache_path(key: str) -> Path:
+    MARKET_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()
+    return MARKET_CACHE_DIR / f"{digest}.json"
+
+
+def _read_market_cache(key: str, max_age_seconds: int) -> dict | None:
+    path = _market_cache_path(key)
+    try:
+        if time.time() - path.stat().st_mtime > max_age_seconds:
+            return None
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _write_market_cache(key: str, payload: dict) -> None:
+    path = _market_cache_path(key)
+    temp_path = path.with_suffix(".tmp")
+    with _MARKET_CACHE_LOCK:
+        temp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        temp_path.replace(path)
+
+
+def _fetch_market_json(url: str, timeout: int = 20) -> dict:
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"})
+    with urlopen(request, timeout=timeout) as response:
+        payload = json.loads(response.read().decode("utf-8", errors="replace"))
+    if not isinstance(payload, dict):
+        raise ValueError("invalid market response")
+    return payload
+
+
+def _load_market_boards() -> list[dict]:
+    cache_key = "eastmoney:boards:v2"
+    cached = _read_market_cache(cache_key, 6 * 60 * 60)
+    if cached and isinstance(cached.get("items"), list):
+        return cached["items"]
+    items: list[dict] = []
+    for board_type, kind in ((2, "industry"), (3, "concept")):
+        for page in range(1, 11):
+            params = {
+                "pn": page,
+                "pz": 100,
+                "po": 1,
+                "np": 1,
+                "fltt": 2,
+                "invt": 2,
+                "fid": "f3",
+                "fs": f"m:90+t:{board_type}+f:!50",
+                "fields": "f12,f14",
+            }
+            try:
+                payload = _fetch_market_json(f"https://push2.eastmoney.com/api/qt/clist/get?{urlencode(params)}")
+            except Exception:  # noqa: BLE001
+                break
+            rows = ((payload.get("data") or {}).get("diff") or [])
+            for row in rows:
+                code = str(row.get("f12") or "").strip()
+                name = str(row.get("f14") or "").strip()
+                if not code or not name:
+                    continue
+                items.append({"id": f"board-{code}", "secid": f"90.{code}", "name": name, "kind": kind})
+            if len(rows) < 100:
+                break
+            time.sleep(0.08)
+    if not items:
+        previous = _read_market_cache("eastmoney:boards:v1", 30 * 24 * 60 * 60)
+        if previous and isinstance(previous.get("items"), list):
+            return previous["items"]
+    unique = list({item["secid"]: item for item in items}.values())
+    unique.sort(key=lambda item: (item["kind"], item["name"]))
+    _write_market_cache(cache_key, {"items": unique, "updated_at": now_utc()})
+    return unique
+
+
+def _search_market_instruments(query: str, limit: int) -> list[dict]:
+    if not query:
+        return []
+    params = {
+        "input": query,
+        "type": 14,
+        "token": "D43BF722C8E33BDC906FB84D85E326E8",
+        "count": min(30, limit),
+    }
+    payload = _fetch_market_json(f"https://searchapi.eastmoney.com/api/suggest/get?{urlencode(params)}")
+    rows = ((payload.get("QuotationCodeTable") or {}).get("Data") or [])
+    items = []
+    board_names: list[str] = []
+    mainland_funds: list[dict] = []
+    for row in rows:
+        secid = str(row.get("QuoteID") or "").strip()
+        name = str(row.get("Name") or "").strip()
+        classify = str(row.get("Classify") or "").lower()
+        code = str(row.get("Code") or "").strip()
+        if classify == "bk" and name:
+            board_names.append(name)
+        if classify == "fund" and secid and name and re.fullmatch(r"[01]\.\d+", secid):
+            mainland_funds.append({"secid": secid, "name": name})
+        if (
+            classify in {"astock", "stock"}
+            and secid
+            and name
+            and re.fullmatch(r"[01]\.\d{6}", secid)
+        ):
+            items.append({
+                "id": f"stock-{secid}",
+                "secid": secid,
+                "code": code or secid.split(".", 1)[1],
+                "name": name,
+                "kind": "stock",
+            })
+            continue
+        # Only mainland exchange indices have a stable historical-candle fallback.
+        # Eastmoney's BK board history endpoint frequently closes the connection,
+        # so do not offer entries that can result in a permanently empty chart.
+        if classify != "index" or not secid or not name or not re.fullmatch(r"(?:0\.399\d+|1\.000\d+)", secid):
+            continue
+        kind = "index" if any(item["secid"] == secid for item in MARKET_INDEX_INSTRUMENTS) else "sector"
+        items.append({"id": f"search-{secid}", "secid": secid, "name": name, "kind": kind})
+    # Some Eastmoney industries (for example "半导体") expose only a BK board
+    # code whose history endpoint is unstable. Fall back to the closest domestic
+    # sector ETF so it can still be manually added and rendered as a K-line.
+    if not items and not mainland_funds:
+        proxy_terms = [
+            "半导体", "芯片", "人工智能", "算力", "军工", "银行", "证券", "医药",
+            "医疗", "新能源", "消费", "有色", "稀土", "光伏", "机器人", "通信",
+        ]
+        proxy_term = next((term for term in proxy_terms if term in query), "")
+        if proxy_term:
+            proxy_params = {
+                "input": f"{proxy_term}ETF",
+                "type": 14,
+                "token": "D43BF722C8E33BDC906FB84D85E326E8",
+                "count": 30,
+            }
+            proxy_payload = _fetch_market_json(f"https://searchapi.eastmoney.com/api/suggest/get?{urlencode(proxy_params)}")
+            proxy_rows = ((proxy_payload.get("QuotationCodeTable") or {}).get("Data") or [])
+            for row in proxy_rows:
+                proxy_secid = str(row.get("QuoteID") or "").strip()
+                proxy_name = str(row.get("Name") or "").strip()
+                proxy_classify = str(row.get("Classify") or "").lower()
+                if proxy_classify == "fund" and re.fullmatch(r"[01]\.\d+", proxy_secid) and proxy_name:
+                    mainland_funds.append({"secid": proxy_secid, "name": proxy_name})
+    if not items and mainland_funds:
+        normalized_query = query.lower()
+        board_name = next((name for name in board_names if name.lower() == normalized_query), "")
+        if not board_name:
+            board_name = next((name for name in board_names if normalized_query in name.lower() or name.lower() in normalized_query), "")
+        board_name = re.sub(r"[ⅠⅡⅢⅣⅤⅥ]+$", "", board_name).strip()
+        proxy = next((item for item in mainland_funds if "etf" in item["name"].lower()), mainland_funds[0])
+        items.append({
+            "id": f"sector-proxy-{proxy['secid']}",
+            "secid": proxy["secid"],
+            "name": board_name or query,
+            "kind": "sector",
+        })
+    return items
+
+
+def list_market_instruments(params: dict[str, list[str]]) -> dict:
+    query = str(params.get("q", [""])[0] or "").strip().lower()
+    try:
+        limit = max(1, min(1500, int(params.get("limit", ["1000"])[0])))
+    except ValueError:
+        limit = 300
+    error = ""
+    items = [*MARKET_INDEX_INSTRUMENTS]
+    if query:
+        local_items = [item for item in items if query in item["name"].lower() or query in item["secid"].lower()]
+        try:
+            remote_items = _search_market_instruments(query, limit)
+        except Exception:  # noqa: BLE001
+            remote_items = []
+        items = list({item["secid"]: item for item in [*remote_items, *local_items]}.values())
+    return {"instruments": items[:limit], "source": "eastmoney/tencent", "error": error}
+
+
+def _get_tencent_kline(secid: str, start: str, end: str) -> dict:
+    market, code = secid.split(".", 1)
+    if market not in {"0", "1"} or not code.isdigit():
+        raise ValueError("unsupported Tencent instrument")
+    symbol = ("sz" if market == "0" else "sh") + code.zfill(6)
+    # Request unadjusted daily data. For ETFs Tencent puts adjusted history in
+    # `qfqday` and can omit today's completed candle, while raw `day` includes it.
+    query = urlencode({"param": f"{symbol},day,{start},{end},1000,"})
+    payload = _fetch_market_json(f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?{query}")
+    series_data = (payload.get("data") or {}).get(symbol) or {}
+    candles = []
+    for parts in (series_data.get("day") or series_data.get("qfqday") or []):
+        if not isinstance(parts, list) or len(parts) < 6:
+            continue
+        try:
+            candles.append({
+                "date": str(parts[0]),
+                "open": float(parts[1]),
+                "close": float(parts[2]),
+                "high": float(parts[3]),
+                "low": float(parts[4]),
+                "volume": float(parts[5]),
+            })
+        except (TypeError, ValueError):
+            continue
+    quote = series_data.get("qt") or {}
+    quote_row = quote.get(symbol) if isinstance(quote, dict) else None
+    name = str(quote_row[1]) if isinstance(quote_row, list) and len(quote_row) > 1 else secid
+    return {"name": name, "code": code, "candles": candles}
+
+
+def get_market_kline(params: dict[str, list[str]]) -> dict:
+    secid = str(params.get("secid", ["1.000001"])[0] or "1.000001").strip()
+    start = str(params.get("start", [""])[0] or "").strip()
+    end = str(params.get("end", [""])[0] or "").strip()
+    force_refresh = str(params.get("refresh", [""])[0] or "").lower() in {"1", "true", "yes"}
+    if not re.fullmatch(r"\d{1,3}\.[A-Za-z0-9]+", secid):
+        raise ValueError("invalid secid")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", start) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", end):
+        raise ValueError("invalid date range")
+    if end < start:
+        raise ValueError("end date precedes start date")
+    cache_key = f"eastmoney:kline:{secid}:{start}:{end}"
+    today = datetime.now(LOCAL_TZ).date().isoformat()
+    # Tencent omits the current trading day when its requested end date is in
+    # the future. Clamp only the upstream query; the UI can keep its full future
+    # planning range while today's completed/intraday candle remains available.
+    market_end = min(end, today)
+    cache_ttl = 60 if end >= today else 15 * 60
+    cached = None if force_refresh else _read_market_cache(cache_key, cache_ttl)
+    if cached and cached.get("candles"):
+        return {**cached, "cached": True}
+    query = urlencode({
+        "secid": secid,
+        "klt": 101,
+        "fqt": 1,
+        "beg": start.replace("-", ""),
+        "end": market_end.replace("-", ""),
+        "lmt": 10000,
+        "fields1": "f1,f2,f3,f4,f5,f6",
+        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+    })
+    data = {}
+    candles = []
+    source = "eastmoney"
+    try:
+        payload = _fetch_market_json(f"https://push2his.eastmoney.com/api/qt/stock/kline/get?{query}")
+        data = payload.get("data") or {}
+        for raw in data.get("klines") or []:
+            parts = str(raw).split(",")
+            if len(parts) < 6:
+                continue
+            try:
+                candles.append({
+                    "date": parts[0],
+                    "open": float(parts[1]),
+                    "close": float(parts[2]),
+                    "high": float(parts[3]),
+                    "low": float(parts[4]),
+                    "volume": float(parts[5]),
+                })
+            except ValueError:
+                continue
+    except Exception:  # noqa: BLE001
+        fallback = _get_tencent_kline(secid, start, market_end)
+        data = {"name": fallback["name"], "code": fallback["code"]}
+        candles = fallback["candles"]
+        source = "tencent"
+    if not candles:
+        fallback = _get_tencent_kline(secid, start, market_end)
+        data = {"name": fallback["name"], "code": fallback["code"]}
+        candles = fallback["candles"]
+        source = "tencent"
+    result = {
+        "series": {"secid": secid, "name": str(data.get("name") or secid), "code": str(data.get("code") or "")},
+        "candles": candles,
+        "source": source,
+        "updated_at": now_utc(),
+        "cached": False,
+    }
+    _write_market_cache(cache_key, result)
+    return result
+
+
 def get_node(node_id: str) -> dict | None:
     with get_connection() as conn:
         row = conn.execute("SELECT * FROM graph_nodes WHERE id = ?", (node_id,)).fetchone()
@@ -747,9 +1154,14 @@ def get_node(node_id: str) -> dict | None:
 
 
 def read_json_body(handler: SimpleHTTPRequestHandler) -> dict:
-    length = int(handler.headers.get("Content-Length") or "0")
+    try:
+        length = int(handler.headers.get("Content-Length") or "0")
+    except ValueError as exc:
+        raise ValueError("invalid Content-Length") from exc
     if length <= 0:
         return {}
+    if length > 2_000_000:
+        raise ValueError("request body exceeds 2 MB")
     body = handler.rfile.read(length).decode("utf-8")
     return json.loads(body or "{}")
 
@@ -797,7 +1209,8 @@ def note_output_to_dict(row: sqlite3.Row | None) -> dict | None:
     result = dict(row)
     for key in ("key_points_json", "tags_json", "entities_json", "action_items_json", "related_node_ids_json"):
         result[key.replace("_json", "")] = json_list(result.pop(key, "[]"))
-    result["raw_response"] = json_object(result.pop("raw_response_json", "{}"))
+    if "raw_response_json" in result:
+        result["raw_response"] = json_object(result.pop("raw_response_json", "{}"))
     return result
 
 
@@ -815,20 +1228,27 @@ def note_to_dict(row: sqlite3.Row, ai_output: dict | None = None, links: list[di
     return result
 
 
-def latest_note_outputs(conn: sqlite3.Connection, note_ids: list[str]) -> dict[str, dict]:
+def latest_note_outputs(conn: sqlite3.Connection, note_ids: list[str], compact: bool = False) -> dict[str, dict]:
     if not note_ids:
         return {}
     placeholders = ",".join("?" for _ in note_ids)
+    columns = """
+      out.id, out.note_id, out.provider, out.model, out.prompt_version,
+      out.short_title, out.summary, out.importance_level, out.confidence,
+      out.key_points_json, out.tags_json, out.entities_json, out.created_at
+    """ if compact else "out.*"
     rows = conn.execute(
         f"""
-        SELECT out.*
+        SELECT {columns}
         FROM note_ai_outputs out
-        JOIN (
-          SELECT note_id, MAX(created_at) AS created_at
-          FROM note_ai_outputs
-          WHERE note_id IN ({placeholders})
-          GROUP BY note_id
-        ) latest ON latest.note_id = out.note_id AND latest.created_at = out.created_at
+        WHERE out.note_id IN ({placeholders})
+          AND out.id = (
+            SELECT newest.id
+            FROM note_ai_outputs newest
+            WHERE newest.note_id = out.note_id
+            ORDER BY newest.created_at DESC, newest.id DESC
+            LIMIT 1
+          )
         """,
         note_ids,
     ).fetchall()
@@ -860,6 +1280,7 @@ def list_notes(params: dict[str, list[str]]) -> dict:
     sources = [item.strip() for item in source.split(",") if item.strip()]
     status = (params.get("status", [""])[0] or "").strip()
     ai_status = (params.get("ai_status", [""])[0] or "").strip()
+    compact = (params.get("view", [""])[0] or "").strip().lower() in {"summary", "compact"}
     try:
         limit = max(1, min(500, int(params.get("limit", ["250"])[0])))
     except ValueError:
@@ -867,6 +1288,8 @@ def list_notes(params: dict[str, list[str]]) -> dict:
 
     clauses = []
     values: list[object] = []
+    clauses.append("source NOT IN ('investment_news', 'vibe_research')")
+    clauses.append("raw_text NOT LIKE 'Investment News 今日要点%'")
     if start:
         clauses.append("note_date >= ?")
         values.append(start)
@@ -932,10 +1355,14 @@ def list_notes(params: dict[str, list[str]]) -> dict:
         values.append(ai_status)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
+    note_columns = """
+      id, source, source_message_id, sender, conversation_id, raw_text,
+      note_date, received_at, status, ai_status, priority, title, summary, metadata_json
+    """ if compact else "*"
     with get_connection() as conn:
         rows = conn.execute(
             f"""
-            SELECT *
+            SELECT {note_columns}
             FROM notes
             {where}
             ORDER BY note_date DESC, received_at DESC
@@ -944,9 +1371,33 @@ def list_notes(params: dict[str, list[str]]) -> dict:
             [*values, limit],
         ).fetchall()
         note_ids = [row["id"] for row in rows]
-        outputs = latest_note_outputs(conn, note_ids)
+        outputs = latest_note_outputs(conn, note_ids, compact=compact)
         notes = [note_to_dict(row, outputs.get(row["id"])) for row in rows]
     return {"notes": notes}
+
+
+def list_investment_news_digests(params: dict[str, list[str]]) -> dict:
+    try:
+        limit = max(1, min(500, int(params.get("limit", ["80"])[0])))
+    except ValueError:
+        limit = 80
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM investment_news_digests
+            ORDER BY digest_date DESC, generated_at DESC, industry_key
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    digests = []
+    for row in rows:
+        item = dict(row)
+        item["source_items"] = json_list(item.pop("source_items_json", "[]"))
+        item["metadata"] = json_object(item.pop("metadata_json", "{}"))
+        digests.append(item)
+    return {"digests": digests}
 
 
 def get_note(note_id: str) -> dict | None:
@@ -960,10 +1411,13 @@ def get_note(note_id: str) -> dict | None:
 
 
 def create_note(payload: dict) -> dict:
-    raw_text = str(payload.get("raw_text") or payload.get("text") or "").strip()
-    if not raw_text:
+    raw_value = payload.get("raw_text") if payload.get("raw_text") is not None else payload.get("text")
+    raw_text = "" if raw_value is None else str(raw_value)
+    if not clean_note_text(raw_text):
         raise ValueError("raw_text is required")
     source = str(payload.get("source") or "manual").strip() or "manual"
+    if source in FRONTIER_NOTE_SOURCES:
+        raise ValueError("frontier information must use the investment news digest store")
     source_message_id = str(payload.get("source_message_id") or "").strip()
     received_at = str(payload.get("received_at") or now_utc())
     note_date = str(payload.get("note_date") or today_local())[:10]
@@ -1363,6 +1817,7 @@ def delete_node(node_id: str) -> dict:
             conn.execute(f"DELETE FROM graph_edges WHERE id IN ({edge_placeholders})", edge_rows)
         conn.execute(f"DELETE FROM node_evidence WHERE node_id IN ({placeholders})", to_delete)
         conn.execute(f"DELETE FROM agent_tasks WHERE node_id IN ({placeholders})", to_delete)
+        conn.execute(f"DELETE FROM note_links WHERE node_id IN ({placeholders})", to_delete)
         conn.execute(f"DELETE FROM graph_nodes WHERE id IN ({placeholders})", to_delete)
     return {"deleted": True, "id": node_id, "count": len(to_delete)}
 
@@ -1481,6 +1936,323 @@ def deepseek_api_url() -> str:
     if not base_url.endswith(("/v1", "/v3", "/api/v3")):
         base_url = f"{base_url}/v1"
     return f"{base_url}/chat/completions"
+
+
+def _note_overview_source() -> tuple[list[dict], str, dict]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM notes
+            WHERE source NOT IN ('investment_news', 'vibe_research')
+              AND raw_text NOT LIKE 'Investment News 今日要点%'
+            ORDER BY note_date DESC, received_at DESC
+            """
+        ).fetchall()
+        outputs = latest_note_outputs(conn, [row["id"] for row in rows], compact=True)
+    notes = [note_to_dict(row, outputs.get(row["id"])) for row in rows]
+    signature_basis = "\n".join(
+        f"{note['id']}:{note.get('content_hash', '')}:{note.get('status', '')}:"
+        f"{note.get('priority', '')}:{(note.get('ai_output') or {}).get('id', '')}"
+        for note in notes
+    )
+    signature = hashlib.sha256(signature_basis.encode("utf-8")).hexdigest()
+    priorities: dict[str, int] = {}
+    sources: dict[str, int] = {}
+    for note in notes:
+        priority = normalize_note_priority(note.get("priority"))
+        source = str(note.get("source") or "other")
+        priorities[priority] = priorities.get(priority, 0) + 1
+        sources[source] = sources.get(source, 0) + 1
+    return notes, signature, {"priorities": priorities, "sources": sources}
+
+
+def _normalize_note_overview(value: object) -> dict:
+    parsed = value if isinstance(value, dict) else {}
+
+    def strings(key: str, limit: int = 10) -> list[str]:
+        source = parsed.get(key)
+        if not isinstance(source, list):
+            return []
+        return [str(item).strip() for item in source if str(item).strip()][:limit]
+
+    categories = []
+    for item in parsed.get("categories", []) if isinstance(parsed.get("categories"), list) else []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        count_match = re.search(r"\d+", str(item.get("count") or "0"))
+        categories.append({
+            "name": name,
+            "count": max(0, int(count_match.group(0))) if count_match else 0,
+            "summary": str(item.get("summary") or "").strip(),
+            "representative_notes": [str(value).strip() for value in item.get("representative_notes", []) if str(value).strip()][:24]
+            if isinstance(item.get("representative_notes"), list) else [],
+        })
+    return {
+        "summary": str(parsed.get("summary") or "").strip(),
+        "categories": categories[:12],
+        "key_insights": strings("key_insights"),
+        "opportunities": strings("opportunities", 8),
+        "risks": strings("risks", 8),
+        "action_items": strings("action_items", 10),
+    }
+
+
+def get_note_overview_analysis() -> dict:
+    notes, signature, statistics = _note_overview_source()
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM note_overview_analyses ORDER BY created_at DESC, id DESC LIMIT 1"
+        ).fetchone()
+    if not row:
+        return {
+            "analysis": None,
+            "note_count": len(notes),
+            "sampled_count": 0,
+            "notes_signature": signature,
+            "stale": bool(notes),
+            "statistics": statistics,
+        }
+    result = dict(row)
+    analysis = _normalize_note_overview(json_object(result.pop("analysis_json", "{}")))
+    return {
+        **result,
+        "analysis": analysis,
+        "current_note_count": len(notes),
+        "notes_signature": result.get("notes_signature", ""),
+        "current_notes_signature": signature,
+        "stale": result.get("notes_signature") != signature,
+        "statistics": statistics,
+    }
+
+
+def move_note_overview_label(payload: dict) -> dict:
+    label = str(payload.get("label") or "").strip()
+    source_name = str(payload.get("source_category") or "").strip()
+    target_name = str(payload.get("target_category") or "").strip()
+    if not label or not source_name or not target_name:
+        raise ValueError("label, source_category and target_category are required")
+    if source_name == target_name:
+        return get_note_overview_analysis()
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM note_overview_analyses ORDER BY created_at DESC, id DESC LIMIT 1"
+        ).fetchone()
+        if not row:
+            raise ValueError("还没有可编辑的全库分析")
+        analysis = _normalize_note_overview(json_object(row["analysis_json"]))
+        source = next((item for item in analysis["categories"] if item["name"] == source_name), None)
+        target = next((item for item in analysis["categories"] if item["name"] == target_name), None)
+        if not source or not target:
+            raise ValueError("分类不存在，请刷新后重试")
+        source["representative_notes"] = [item for item in source["representative_notes"] if item != label]
+        if label not in target["representative_notes"]:
+            target["representative_notes"] = [*target["representative_notes"], label]
+            source["count"] = max(0, int(source.get("count") or 0) - 1)
+            target["count"] = max(0, int(target.get("count") or 0) + 1)
+        conn.execute(
+            "UPDATE note_overview_analyses SET analysis_json = ? WHERE id = ?",
+            (json.dumps(analysis, ensure_ascii=False), row["id"]),
+        )
+    return get_note_overview_analysis()
+
+
+def analyze_notes_overview() -> dict:
+    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError("DEEPSEEK_API_KEY is not set")
+    notes, signature, statistics = _note_overview_source()
+    if not notes:
+        raise ValueError("没有可分析的笔记")
+
+    # Keep the whole-library statistics while bounding the prompt. Recent high-priority
+    # notes are most useful when the library is larger than the model context window.
+    priority_rank = {f"P{level}": level for level in range(6)}
+    selected = sorted(
+        notes,
+        key=lambda note: (priority_rank.get(normalize_note_priority(note.get("priority")), 5), -int(re.sub(r"\D", "", str(note.get("note_date") or "0")) or 0)),
+    )[:240]
+    compact_notes = []
+    for note in selected:
+        ai_output = note.get("ai_output") or {}
+        text = str(
+            ai_output.get("summary")
+            or note.get("summary")
+            or note.get("normalized_text")
+            or note.get("raw_text")
+            or ""
+        ).strip()
+        compact_notes.append({
+            "id": note["id"],
+            "date": note.get("note_date"),
+            "priority": normalize_note_priority(note.get("priority")),
+            "title": str(ai_output.get("short_title") or note.get("title") or "")[:80],
+            "summary": clean_note_text(text)[:220],
+            "tags": (ai_output.get("tags") or [])[:8],
+            "entities": (ai_output.get("entities") or [])[:6],
+        })
+    prompt = {
+        "task": (
+            "从个人投研视角整体分类和分析这些笔记。分类必须基于内容主题而不是来源，"
+            "合并同义主题；识别跨笔记共识、冲突、风险、机会和下一步验证事项。"
+            "不得虚构笔记中没有的信息。只输出严格 JSON。"
+        ),
+        "library_note_count": len(notes),
+        "sampled_note_count": len(compact_notes),
+        "statistics": statistics,
+        "notes": compact_notes,
+        "required_schema": {
+            "summary": "全库整体判断，2-4句",
+            "categories": [{"name": "主题分类", "count": 1, "summary": "该类核心内容", "representative_notes": ["代表笔记标题"]}],
+            "key_insights": ["跨笔记关键洞察"],
+            "opportunities": ["值得跟踪的机会"],
+            "risks": ["风险或观点冲突"],
+            "action_items": ["下一步验证事项"],
+        },
+    }
+    model = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+    request_body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "你是严谨的中文投研知识库分析师，擅长主题聚类和跨笔记综合。"},
+            {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
+        ],
+        "temperature": 0.2,
+        "response_format": {"type": "json_object"},
+    }
+    req = Request(
+        deepseek_api_url(),
+        data=json.dumps(request_body, ensure_ascii=False).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=120) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            status = int(resp.status)
+    except HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        status = int(exc.code)
+    if status != 200:
+        raise RuntimeError(f"DeepSeek HTTP {status}: {raw[:300]}")
+    response = json.loads(raw)
+    content = (response.get("choices") or [{}])[0].get("message", {}).get("content") or "{}"
+    content = re.sub(r"^```(?:json)?|```$", "", content.strip(), flags=re.I).strip()
+    analysis = _normalize_note_overview(json.loads(content))
+    analysis_id = f"note-overview:{int(time.time() * 1000)}"
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO note_overview_analyses (
+              id, notes_signature, note_count, provider, model, analysis_json, created_at
+            ) VALUES (?, ?, ?, 'deepseek', ?, ?, ?)
+            """,
+            (analysis_id, signature, len(notes), model, json.dumps(analysis, ensure_ascii=False), now_utc()),
+        )
+    return {
+        "id": analysis_id,
+        "analysis": analysis,
+        "note_count": len(notes),
+        "sampled_count": len(compact_notes),
+        "provider": "deepseek",
+        "model": model,
+        "notes_signature": signature,
+        "stale": False,
+        "statistics": statistics,
+        "created_at": now_utc(),
+    }
+
+
+def analyze_note_risk_timing(payload: dict) -> dict:
+    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError("DEEPSEEK_API_KEY is not set")
+    text = str(payload.get("text") or "").strip()
+    current_date = str(payload.get("current_date") or datetime.now(LOCAL_TZ).date().isoformat()).strip()[:10]
+    if not text:
+        raise ValueError("text is required")
+    prompt = {
+        "current_date": current_date,
+        "text": text,
+        "task": (
+            "提取这条投研风险提示的有效日期范围和风险机会系数。"
+            "时间表达描述的是事件发生时间，不是笔记记录时间。"
+            "例如：下周=下周一至周日；7月中旬=7月11日至20日；"
+            "下周1/下周一只表示下周一当天，下周2/下周二只表示下周二当天，依此类推；"
+            "7-8月底表示从7月1日至8月最后一天；风险期未说明等级时按低风险系数1；"
+            "8月中旬到9月=8月11日至9月最后一天。没有年份时结合 current_date 选择合理年份。"
+            "风险映射：低风险=1，中风险=2，高风险=3；"
+            "机会映射：低机会=-1，中机会=-2，高机会=-3；未说明则为0。"
+            "只输出 JSON，不要解释。"
+        ),
+        "required_schema": {
+            "start": "YYYY-MM-DD",
+            "end": "YYYY-MM-DD",
+            "coefficient": "-3到3的整数",
+            "time_expression": "识别到的原始时间表达",
+            "reason": "一句简短判断依据",
+        },
+    }
+    request_body = {
+        "model": os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat",
+        "messages": [
+            {"role": "system", "content": "你是中文时间范围和投研风险信号解析器，必须输出严格 JSON。"},
+            {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
+        ],
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+    }
+    req = Request(
+        deepseek_api_url(),
+        data=json.dumps(request_body, ensure_ascii=False).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=60) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            status = int(resp.status)
+    except HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        status = int(exc.code)
+    if status != 200:
+        raise RuntimeError(f"DeepSeek HTTP {status}: {raw[:300]}")
+    data = json.loads(raw)
+    content = (data.get("choices") or [{}])[0].get("message", {}).get("content") or "{}"
+    content = re.sub(r"^```(?:json)?|```$", "", content.strip(), flags=re.I).strip()
+    parsed = json.loads(content)
+    start = str(parsed.get("start") or "")[:10]
+    end = str(parsed.get("end") or start)[:10]
+    try:
+        start_date = datetime.strptime(start, "%Y-%m-%d").date()
+        end_date = datetime.strptime(end, "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise ValueError("DeepSeek returned an invalid date range") from exc
+    if end_date < start_date:
+        start_date, end_date = end_date, start_date
+    explicit_weekday = re.search(r"(?:下周|下星期)\s*([1-7一二三四五六日天])", text)
+    if explicit_weekday:
+        weekday_map = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "日": 7, "天": 7}
+        target_weekday = int(explicit_weekday.group(1)) if explicit_weekday.group(1).isdigit() else weekday_map[explicit_weekday.group(1)]
+        base_date = datetime.strptime(current_date, "%Y-%m-%d").date()
+        current_weekday = base_date.isoweekday()
+        exact_date = base_date + timedelta(days=7 - current_weekday + target_weekday)
+        start_date = exact_date
+        end_date = exact_date
+    try:
+        coefficient = max(-3, min(3, int(parsed.get("coefficient") or 0)))
+    except (TypeError, ValueError):
+        coefficient = 0
+    return {
+        "start": start_date.isoformat(),
+        "end": end_date.isoformat(),
+        "coefficient": coefficient,
+        "time_expression": str(parsed.get("time_expression") or "").strip(),
+        "reason": str(parsed.get("reason") or "").strip(),
+        "source": "deepseek",
+    }
 
 
 def clean_html_text(html: str) -> str:
@@ -1691,8 +2463,23 @@ class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(FRONTEND_ROOT), **kwargs)
 
+    def log_message(self, format: str, *args: object) -> None:
+        if sys.stderr is not None:
+            super().log_message(format, *args)
+
     def end_headers(self) -> None:
-        self.send_header("Cache-Control", "no-store")
+        parsed = urlparse(self.path)
+        asset_name = Path(parsed.path).name
+        asset_is_versioned = bool(parsed.query) or bool(re.search(r"-[A-Za-z0-9_-]{8,}\.", asset_name))
+        if parsed.path.startswith("/assets/") and asset_is_versioned:
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        elif parsed.path.startswith("/assets/"):
+            self.send_header("Cache-Control", "no-cache, must-revalidate")
+        else:
+            self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
         super().end_headers()
 
     def send_json(self, payload: object, status: int = 200) -> None:
@@ -1703,12 +2490,40 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_exception(self, exc: Exception) -> None:
+        if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError, ValueError)):
+            self.send_json({"error": str(exc)}, 400)
+            return
+        if isinstance(exc, sqlite3.IntegrityError):
+            self.send_json({"error": str(exc)}, 409)
+            return
+        if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+            self.send_json({"error": "operation timed out"}, 504)
+            return
+        if sys.stderr is not None:
+            traceback.print_exception(exc, file=sys.stderr)
+        self.send_json({"error": "internal server error", "detail": str(exc)[:240]}, 500)
+
+    def run_handler(self, callback) -> None:
+        try:
+            callback()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as exc:  # noqa: BLE001
+            self.send_exception(exc)
+
     def do_GET(self) -> None:
+        self.run_handler(self.handle_GET)
+
+    def handle_GET(self) -> None:
         request_path = unquote(self.path.split("?", 1)[0]).rstrip("/") or "/"
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
         if request_path == "/api/dashboard":
             self.send_json(get_dashboard())
+            return
+        if request_path == "/api/ui-preferences":
+            self.send_json(get_ui_preferences())
             return
         if request_path == "/api/graph":
             self.send_json(get_graph())
@@ -1716,9 +2531,15 @@ class Handler(SimpleHTTPRequestHandler):
         if request_path == "/api/notes":
             self.send_json(list_notes(params))
             return
+        if request_path == "/api/notes/overview":
+            self.send_json(get_note_overview_analysis())
+            return
         if request_path == "/api/investment-news/radar":
             refresh = (params.get("refresh", [""])[0] or "").lower() in {"1", "true", "yes"}
             self.send_json(get_investment_news_radar(refresh=refresh))
+            return
+        if request_path == "/api/investment-news/digests":
+            self.send_json(list_investment_news_digests(params))
             return
         if request_path == "/api/investment-news/push-status":
             self.send_json(investment_news_push_status())
@@ -1736,6 +2557,12 @@ class Handler(SimpleHTTPRequestHandler):
                 limit = 20
             self.send_json({"stocks": search_stocks(query, limit)})
             return
+        if request_path == "/api/market/instruments":
+            self.send_json(list_market_instruments(params))
+            return
+        if request_path == "/api/market/kline":
+            self.send_json(get_market_kline(params))
+            return
         if request_path.startswith("/api/nodes/"):
             node_id = request_path.removeprefix("/api/nodes/")
             node = get_node(node_id)
@@ -1746,7 +2573,13 @@ class Handler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_PATCH(self) -> None:
+        self.run_handler(self.handle_PATCH)
+
+    def handle_PATCH(self) -> None:
         try:
+            if self.path == "/api/notes/overview":
+                self.send_json(move_note_overview_label(read_json_body(self)))
+                return
             if self.path.startswith("/api/notes/"):
                 note_id = unquote(self.path.removeprefix("/api/notes/"))
                 note = update_note(note_id, read_json_body(self))
@@ -1767,12 +2600,24 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_json({"error": str(exc)}, 400)
 
     def do_POST(self) -> None:
+        self.run_handler(self.handle_POST)
+
+    def handle_POST(self) -> None:
         try:
             request_path = unquote(self.path.split("?", 1)[0]).rstrip("/") or "/"
             if request_path.startswith("/api/notes/") and request_path.endswith("/process"):
                 note_id = request_path.removeprefix("/api/notes/").removesuffix("/process").rstrip("/")
                 result = process_note_now(note_id)
                 self.send_json(result if result.get("note") else {"error": "not found"}, 200 if result.get("note") else 404)
+                return
+            if request_path == "/api/notes/analyze-risk":
+                self.send_json(analyze_note_risk_timing(read_json_body(self)))
+                return
+            if request_path == "/api/ui-preferences":
+                self.send_json(save_ui_preferences(read_json_body(self)))
+                return
+            if request_path == "/api/notes/analyze-overview":
+                self.send_json(analyze_notes_overview())
                 return
             if self.path in ("/api/notes", "/api/notes/inbox"):
                 self.send_json(create_note(read_json_body(self)), 201)
@@ -1808,6 +2653,9 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_json({"error": str(exc)}, 400)
 
     def do_DELETE(self) -> None:
+        self.run_handler(self.handle_DELETE)
+
+    def handle_DELETE(self) -> None:
         if self.path.startswith("/api/notes/"):
             note_id = unquote(self.path.removeprefix("/api/notes/"))
             result = delete_note(note_id)

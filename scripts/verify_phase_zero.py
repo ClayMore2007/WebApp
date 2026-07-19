@@ -41,6 +41,7 @@ def main() -> int:
             WHERE s.id IS NULL OR t.id IS NULL
             """
         ).fetchone()[0]
+        foreign_key_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
 
     sources = json.loads(SOURCES_PATH.read_text(encoding="utf-8")).get("sources", [])
     enabled_sources = [source for source in sources if source.get("enabled", True)]
@@ -49,6 +50,11 @@ def main() -> int:
     ok &= expect("companies", company_count >= 20, f"{company_count} companies")
     ok &= expect("graph_size", node_count >= 30 and edge_count >= 30, f"{node_count} nodes / {edge_count} edges")
     ok &= expect("edge_integrity", orphan_edges == 0, f"{orphan_edges} orphan edges")
+    ok &= expect(
+        "foreign_key_integrity",
+        len(foreign_key_violations) == 0,
+        f"{len(foreign_key_violations)} foreign key violations",
+    )
     ok &= expect("rss_sources", len(enabled_sources) >= 3, f"{len(enabled_sources)} enabled RSS sources")
     ok &= expect("items_table", item_count >= 0, f"{item_count} items")
     ok &= expect("evidence_sources", evidence_source_count >= 1, f"{evidence_source_count} sources")

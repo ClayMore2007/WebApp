@@ -19,7 +19,7 @@ load_local_env(ROOT)
 DB_PATH = ROOT / "data" / "app.db"
 DEEPSEEK_URL = os.environ.get("DEEPSEEK_API_URL", "https://api.deepseek.com/chat/completions")
 DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
-PROMPT_VERSION = "notes-v1"
+PROMPT_VERSION = "notes-v2"
 SINGLE_PASS_CHAR_LIMIT = 6000
 CHUNK_CHAR_LIMIT = 3200
 CHUNK_OVERLAP = 180
@@ -96,8 +96,6 @@ def final_required_schema() -> dict:
         "key_points": ["关键要点，最多8条"],
         "tags": ["标签"],
         "entities": [{"type": "company|chain|concept|product|person|other", "name": "实体名"}],
-        "action_items": ["需要后续验证或处理的事项"],
-        "related_chains": ["可能相关产业链"],
         "importance_level": "P0|P1|P2|P3|P4|P5",
         "confidence": "high|medium|low",
     }
@@ -106,7 +104,8 @@ def final_required_schema() -> dict:
 def build_prompt(note: sqlite3.Row) -> list[dict]:
     system = (
         "你是个人投研笔记整理助手。请把用户的微信笔记整理成结构化 JSON。"
-        "要优先保留原文中的事实、数字、公司、产业链和待验证点。"
+        "要优先保留原文中的事实、数字、公司和产业链信息。"
+        "不要生成待验证事项、行动项或关联图谱。"
         "只输出 JSON，不要输出 Markdown。保持谨慎，不要编造事实。"
     )
     user = {
@@ -165,8 +164,6 @@ def build_chunk_prompt(note: sqlite3.Row, chunk: str, index: int, total: int) ->
             "key_points": ["当前分段关键要点，最多6条"],
             "tags": ["标签"],
             "entities": [{"type": "company|chain|concept|product|person|other", "name": "实体名"}],
-            "action_items": ["当前分段需要后续验证或处理的事项"],
-            "related_chains": ["可能相关产业链"],
             "importance_level": "P0|P1|P2|P3|P4|P5",
             "confidence": "high|medium|low",
         },
@@ -190,8 +187,6 @@ def build_merge_prompt(note: sqlite3.Row, chunk_results: list[dict]) -> list[dic
             "key_points": list_of_strings(item.get("key_points"), 8),
             "tags": list_of_strings(item.get("tags"), 8),
             "entities": item.get("entities") if isinstance(item.get("entities"), list) else [],
-            "action_items": list_of_strings(item.get("action_items"), 8),
-            "related_chains": list_of_strings(item.get("related_chains"), 8),
             "importance_level": normalize_priority(item.get("importance_level")),
             "confidence": item.get("confidence") or "medium",
         }
@@ -256,46 +251,12 @@ def process_note_with_deepseek(api_key: str, note: sqlite3.Row) -> dict:
     }
 
 
-def related_node_ids(conn: sqlite3.Connection, parsed: dict) -> list[str]:
-    names = []
-    for item in parsed.get("entities") or []:
-        if isinstance(item, dict) and item.get("name"):
-            names.append(str(item["name"]).strip())
-    names.extend(str(item).strip() for item in parsed.get("related_chains") or [] if item)
-    names.extend(str(item).strip() for item in parsed.get("tags") or [] if item)
-    names = [name for name in names if name]
-    if not names:
-        return []
-
-    matched: list[str] = []
-    for row in conn.execute("SELECT id, label FROM graph_nodes WHERE type IN ('company', 'chain', 'stage', 'concept', 'sector')"):
-        label = str(row["label"] or "")
-        if any(name == label or name in label or label in name for name in names):
-            matched.append(row["id"])
-    return matched[:12]
-
-
-def investment_news_title(note: sqlite3.Row) -> str:
-    source = str(note["source"] or "").strip().lower()
-    raw_text = str(note["raw_text"] or "")
-    if source not in {"investment_news", "vibe_research"} and not raw_text.startswith("Investment News 今日要点"):
-        return ""
-    first_line = raw_text.splitlines()[0].strip() if raw_text else ""
-    prefix = "Investment News 今日要点 · "
-    if first_line.startswith(prefix):
-        title = first_line[len(prefix):].strip()
-        title = re.sub(r"\s*·\s*\d{4}-\d{2}-\d{2}\s*$", "", title).strip()
-        return title
-    return str(note["title"] or "").strip()
-
-
 def store_output(conn: sqlite3.Connection, note: sqlite3.Row, result: dict) -> None:
     parsed = result["parsed"]
     raw = result["raw"]
-    related_ids = related_node_ids(conn, parsed)
     output_id = f"note-ai:{note['id']}:{int(time.time())}"
     short_title = str(parsed.get("short_title") or "").strip()[:80]
-    display_title = investment_news_title(note) or short_title
+    display_title = short_title
     summary = str(parsed.get("summary") or "").strip()
     detailed_summary = str(parsed.get("detailed_summary") or parsed.get("detail") or "").strip()
     confidence = str(parsed.get("confidence") or "medium").strip() or "medium"
@@ -323,32 +284,17 @@ def store_output(conn: sqlite3.Connection, note: sqlite3.Row, result: dict) -> N
             json_array(list_of_strings(parsed.get("key_points"), 10)),
             json_array(parsed.get("tags")),
             json_array(parsed.get("entities")),
-            json_array(parsed.get("action_items")),
-            json_array(related_ids),
+            json_array([]),
+            json_array([]),
             importance,
             confidence,
             json.dumps(raw, ensure_ascii=False),
             utc_now(),
         ),
     )
-    for node_id in related_ids:
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO note_links (
-              id, note_id, node_id, relation_type, confidence, review_status, metadata_json
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                f"note-link:{note['id']}:{node_id}",
-                note["id"],
-                node_id,
-                "mentions",
-                confidence,
-                "pending",
-                json.dumps({"provider": "deepseek", "output_id": output_id}, ensure_ascii=False),
-            ),
-        )
+    for link_row in conn.execute("SELECT id, metadata_json FROM note_links WHERE note_id = ?", (note["id"],)).fetchall():
+        if load_json_object(link_row["metadata_json"]).get("provider") == "deepseek":
+            conn.execute("DELETE FROM note_links WHERE id = ?", (link_row["id"],))
     conn.execute(
         """
         UPDATE notes
